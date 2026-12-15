@@ -3,6 +3,8 @@
 An [OpenCode](https://opencode.ai) plugin that adds **Mistral Vibe** as a model provider (`vibe/...`) by the official
 **`vibe-acp`** binary over the [Agent Client Protocol](https://agentclientprotocol.com). OpenCode **v2** only.
 
+Published on npm as [`@yggdraz/opencode-vibe-acp`](https://www.npmjs.com/package/@yggdraz/opencode-vibe-acp).
+
 - Models and thinking levels are discovered live from `vibe-acp` — no hard-coded model list to maintain
 - Context limits come from Vibe's own catalogue cache, so OpenCode shows the same numbers the Vibe CLI does
 - Models your Vibe hides are hidden in OpenCode's picker too
@@ -41,7 +43,7 @@ Options go under the plugin entry in `opencode.jsonc` (`{ "package": "@yggdraz/o
 | `mode`       | `string`                        | unset   | Default Vibe session mode applied on new and resumed conversations (`ask`, `accept-edits`, `smart-approve`, `auto-approve`)          |
 | `titleModel` | `string`                        | unset   | Route title generation to this Vibe model id instead of the active chat model                                                        |
 | `probeHome`  | `string`                        | unset   | Vibe home directory used by the model-discovery probe only. By default the real `~/.vibe` is mirrored into a temp dir (volatile entries excluded), so probing never mutates your real config |
-| `debug`      | `boolean`                       | `false` | Log ACP traffic, extension notifications and internal decisions to stderr (`[@yggdraz/opencode-vibe-acp] …`)                                 |
+| `debug`      | `boolean`                       | `false` | Log ACP traffic, extension notifications and internal decisions to stderr (`[@yggdraz/opencode-vibe-acp] …`)                        |
 
 `vibe-acp` takes no arguments; it is started in the project directory and inherits your existing Vibe sign-in. The
 plugin never calls `authenticate`, because the CLI is already logged in.
