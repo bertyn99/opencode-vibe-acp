@@ -4,18 +4,22 @@ import {
   PLUGIN_VERSION,
   type AgentCapabilities,
   type ClientCapabilities,
+  type ConfigOptionUpdate,
   type ContentBlock,
   type ElicitationCreateRequest,
   type ElicitationResponse,
   type InitializeResponse,
   type JsonObject,
+  type NoticeUpdate,
   type PermissionOption,
   type PermissionRequest,
   type PromptResult,
+  type SessionInfoUpdate,
   type SessionListResult,
   type SessionOptionsResult,
   type SessionSetup,
   type SessionUpdate,
+  type SubagentUpdate,
 } from "./types"
 
 export interface AcpClientOptions {
@@ -41,6 +45,8 @@ export interface AcpClientOptions {
   onClientTool?: (method: string, params: unknown, signal: AbortSignal) => Promise<unknown>
   /** Receives non-`session/update` notifications from the agent (e.g. `_session/retrying`, `_config/changed`). */
   onNotification?: (method: string, params: unknown) => void
+  /** Receives live `notice` session updates (only sent when `clientCapabilities.session.notices` is advertised). */
+  onNotice?: (sessionId: string, notice: NoticeUpdate) => void
   cwd?: string
   /** Replaces the whole argument list (tests run a fake agent through this). */
   argv?: readonly string[]
@@ -169,6 +175,30 @@ export class AcpClient {
   /** Standard ACP `logout` (vibe-acp 3.2.1+): signs Vibe out and clears its stored credentials. */
   async logout(): Promise<void> {
     await this.request("logout", {})
+  }
+
+  /**
+   * Standard ACP `session/set_title` (vibe-acp 3.2.1+). Older builds only know the vibe extension
+   * `_session/set_title`, so a `-32601` falls back to it.
+   */
+  async setTitle(sessionId: string, title: string): Promise<void> {
+    try {
+      await this.request("session/set_title", { sessionId, title })
+    } catch (error) {
+      if (error instanceof AcpRpcError && error.code === -32601) {
+        await this.request("_session/set_title", { sessionId, title })
+        return
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Standard ACP `session/set_mode` (vibe-acp 3.2.1+): switches the session's approval mode.
+   * Older builds answer `-32601`; callers fall back to `session/set_config_option` with the `mode` id.
+   */
+  async setSessionMode(sessionId: string, modeId: string): Promise<void> {
+    await this.request("session/set_mode", { sessionId, modeId })
   }
 
   /**
@@ -387,14 +417,36 @@ export class AcpClient {
 
   private route(params: { sessionId?: string; update?: SessionUpdate } | undefined) {
     if (!params?.sessionId || !params.update) return
+    const update = params.update
+    const type = update.sessionUpdate
+    // Agent-reported metadata and live notices are tracked centrally, so they are recorded even when
+    // no prompt listener is attached to the session (e.g. right after session/new).
+    switch (type) {
+      case "session_info_update": {
+        const info = update as SessionInfoUpdate
+        this.sessionTitles.set(params.sessionId, info.title ?? null)
+        break
+      }
+      case "subagent_update": {
+        const sub = update as SubagentUpdate
+        if (sub.sessionId) this.subagents.set(sub.sessionId, { title: sub.title, description: sub.description })
+        break
+      }
+      case "config_option_update": {
+        const current = this.optionsBySession.get(params.sessionId)
+        if (current) current.configOptions = (update as ConfigOptionUpdate).configOptions ?? null
+        break
+      }
+    }
+    if (type === "notice") this.options.onNotice?.(params.sessionId, update as NoticeUpdate)
     try {
-      this.options.onUpdate?.(params.sessionId, params.update)
+      this.options.onUpdate?.(params.sessionId, update)
     } catch (error) {
       this.options.debug?.("listener-error", String(error))
     }
     for (const listener of this.listeners.get(params.sessionId) ?? []) {
       try {
-        listener(params.update)
+        listener(update)
       } catch (error) {
         this.options.debug?.("listener-error", String(error))
       }
@@ -445,6 +497,13 @@ export class AcpClient {
           this.write({ jsonrpc: "2.0", id, error: { code, message: msg } })
         },
       )
+      return
+    }
+    // The agent may ask for the config options a session runs with; answer from the recorded setup.
+    if (method === "session/options") {
+      const sessionId = (params as { sessionId?: string } | undefined)?.sessionId
+      const recorded = sessionId ? this.sessionOptions(sessionId) : undefined
+      this.write({ jsonrpc: "2.0", id, result: (recorded ?? {}) as JsonObject })
       return
     }
     // vibe-acp never needs client-side fs/terminal when those capabilities are not advertised.
