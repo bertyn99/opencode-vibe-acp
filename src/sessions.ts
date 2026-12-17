@@ -9,6 +9,7 @@ import {
   type ConfigOption,
   type ConfigOptionUpdate,
   type ContentBlock,
+  type InitialSessionConfigOption,
   type PromptResult,
   type SessionSetup,
   type SessionUpdate,
@@ -175,13 +176,13 @@ export class VibeSessions {
     this.live.set(childID, { acpSessionId: result.sessionId, generation: this.client.generation, model: parent.model })
   }
 
-  /** Pushes an OpenCode session title to Vibe's session list (best-effort `_session/set_title`). */
+  /** Pushes an OpenCode session title to Vibe's session list (best-effort; standard `session/set_title` first). */
   async rename(sessionID: string, title: string): Promise<void> {
     const record = await this.load(sessionID)
     if (!record) return
     const clean = sanitizeTitle(title)
     if (!clean) return
-    await this.client.request("_session/set_title", { sessionId: record.acpSessionId, title: clean }).catch(() => {})
+    await this.client.setTitle(record.acpSessionId, clean).catch(() => {})
   }
 
   /** Sets the Vibe session mode of an OpenCode session; returns the applied mode, or undefined when it has no conversation. */
@@ -191,9 +192,7 @@ export class VibeSessions {
       if (!live) return undefined
       this.stopIdle(sessionID)
       try {
-        const configured = await this.setConfig(live, MODE_CONFIG_ID, mode)
-        this.syncLive(live, configured)
-        if (live.mode !== mode) live.mode = mode
+        await this.applyMode(live, mode)
         return live.mode
       } finally {
         this.schedule(sessionID)
@@ -365,7 +364,7 @@ export class VibeSessions {
     const continuing = decision.kind === "continue"
     const rendered = decision.kind === "continue" ? continued(request.prompt, groups, decision) : replayed(request.prompt, groups)
     const previous = this.live.get(sessionID)
-    const live = continuing ? previous! : await this.create(true, this.options.resolveInitialMode?.(sessionID, request.headerAgent))
+    const live = continuing ? previous! : await this.create(true, this.options.resolveInitialMode?.(sessionID, request.headerAgent), request)
     if (!continuing) this.live.set(sessionID, live)
     const mode: RunMode = continuing ? (reattached ? "reattached" : "continue") : "fresh"
     const reason = decision.kind === "fresh" ? describeReason(record ? decision.reason : "no-record") : undefined
@@ -473,8 +472,12 @@ export class VibeSessions {
     }
   }
 
-  private async create(primary: boolean, initialMode?: string): Promise<Live> {
-    const setup = await this.client.request<SessionSetup>("session/new", { cwd: this.options.cwd, mcpServers: this.options.mcpServers ?? [] })
+  private async create(primary: boolean, initialMode?: string, seed?: Pick<RunRequest, "modelId" | "thoughtLevel">): Promise<Live> {
+    // ACP v1: when the agent advertises `sessionCapabilities.options`, the initial model/thinking/mode go in
+    // the `session/new` payload itself instead of follow-up `session/set_config_option` calls.
+    const configOptions = this.initialConfigOptions(primary, initialMode, seed)
+    const setup = await this.client.request<SessionSetup>("session/new", { cwd: this.options.cwd, mcpServers: this.options.mcpServers ?? [], configOptions })
+    this.client.noteSessionSetup(setup.sessionId, setup)
     // Never let catalog bookkeeping break a request, and skip helper sessions.
     if (primary) {
       try {
@@ -494,13 +497,51 @@ export class VibeSessions {
     const targetMode = initialMode ?? this.options.mode
     if (primary && targetMode && live.mode !== targetMode) {
       try {
-        await this.setConfig(live, MODE_CONFIG_ID, targetMode)
-        live.mode = targetMode
+        await this.applyMode(live, targetMode)
       } catch (error) {
         this.options.debug?.("mode option not applied", String(error))
       }
     }
     return live
+  }
+
+  /**
+   * Initial `configOptions` for a `session/new` payload (ACP `InitialSessionConfigOption`: a
+   * `session/set_config_option` call without `sessionId`, applied by the agent in order). Only sent when the
+   * agent advertises `sessionCapabilities.options`; `undefined` omits the field so the agent uses its defaults.
+   */
+  private initialConfigOptions(
+    primary: boolean,
+    initialMode: string | undefined,
+    seed?: Pick<RunRequest, "modelId" | "thoughtLevel">,
+  ): InitialSessionConfigOption[] | undefined {
+    if (!this.client.agentCapabilities?.sessionCapabilities?.options) return undefined
+    const initial: InitialSessionConfigOption[] = []
+    if (seed) {
+      initial.push({ configId: MODEL_CONFIG_ID, value: seed.modelId })
+      const thinking = this.options.catalog?.(seed.modelId)?.thinking
+      if (thinking) initial.push({ configId: THINKING_CONFIG_ID, value: seed.thoughtLevel ?? thinking.default })
+    }
+    const mode = primary ? (initialMode ?? this.options.mode) : undefined
+    if (mode) initial.push({ configId: MODE_CONFIG_ID, value: mode })
+    return initial
+  }
+
+  /**
+   * Switches the approval mode with the standard `session/set_mode` (vibe-acp 3.2.1+). Older builds answer
+   * `-32601`, and the mode falls back to a `session/set_config_option` on the `mode` id.
+   */
+  private async applyMode(live: Live, mode: string) {
+    try {
+      await this.client.setSessionMode(live.acpSessionId, mode)
+      live.mode = mode
+      return
+    } catch (error) {
+      if (!(error instanceof AcpRpcError) || error.code !== -32601) throw error
+    }
+    const configured = await this.setConfig(live, MODE_CONFIG_ID, mode)
+    this.syncLive(live, configured)
+    if (live.mode !== mode) live.mode = mode
   }
 
   /**
@@ -524,6 +565,7 @@ export class VibeSessions {
       if (sessionOpenElsewhere(error)) return "busy"
       throw this.unverified("resume failed", error)
     }
+    if (setup?.configOptions || setup?.modes) this.client.noteSessionSetup(record.acpSessionId, setup)
     const live: Live = {
       acpSessionId: record.acpSessionId,
       generation: this.client.generation,
@@ -537,8 +579,7 @@ export class VibeSessions {
     const desiredMode = this.options.resolveInitialMode?.(sessionID) ?? this.options.mode
     if (desiredMode && live.mode !== desiredMode) {
       try {
-        await this.setConfig(live, MODE_CONFIG_ID, desiredMode)
-        live.mode = desiredMode
+        await this.applyMode(live, desiredMode)
       } catch (error) {
         this.options.debug?.("mode option not applied after resume", String(error))
       }
