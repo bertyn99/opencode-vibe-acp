@@ -10,6 +10,8 @@ Bun is the toolchain (not npm/node):
 - `bun test test/convert.test.ts` — single file; `bun test -t "name"` for a filter
 - `bun run typecheck` — `tsc --noEmit` over `src`, `test`, `scripts`; run alongside tests, they catch different things
 - `bun run build` — tsup bundles JS, then `tsc -p tsconfig.build.json` emits declarations. Both steps required; only `dist/` publishes (`main`/`types` point there)
+- `bun run audit` — session-audit eval over the real OpenCode session DB (`scripts/session-audit.ts`, checks F1–F8; exits 1 on any failed check)
+- `bun run audit:acp` — ACP v1 conformance eval over `src/` (`scripts/acp-audit.ts`, checks A1–A33; exits 1 while any check is not fully supported, `--allow-gaps` to report only). Pins live in `test/audit-findings.test.ts` / `test/acp-audit.test.ts` — flip a pin in the same change that implements a gap.
 
 Live scripts hit the real Vibe subscription (cost tokens, need `vibe` signed in and `vibe-acp` on PATH) — not part of `bun test`:
 
@@ -23,6 +25,16 @@ Live scripts hit the real Vibe subscription (cost tokens, need `vibe` signed in 
 - The hard-coded `DEFAULT_CATALOG` in `src/models.ts` mirrors what `vibe-acp` 3.1.3 ships; it is the fallback while probing runs. The discovered catalog is cached in the plugin store under the versioned key `catalog.v2` — bump the key if the shape changes.
 - `src/sync/` implements session continuity: prompts are split into groups and hashed (key-order-independent canonical JSON in `sync/canonical.ts`), persisted as a `SessionRecord`, and `sync/decide.ts` picks fresh/resume/replace. A trailing `ANY_REPLY` marker means vibe took the turn but never finished it — such turns are never re-sent.
 - Tests in `test/review.test.ts` are grouped by numbered constraints (C1–C3, M1–M7) from an independent review; the behavior each group pins is documented at the top of that file.
+
+## Learning more about Effect
+
+This repository uses the Effect TypeScript library (`effect` dependency; the plugin entry is an `@opencode/plugin/effect` `Plugin.define({ id, effect })`).
+
+Before writing any Effect code, first read `node_modules/effect/AGENTS.md`
+completely, and follow the links in the file when required.
+
+If you need to learn more about particular Effect apis and concepts that the
+guide doesn't cover, search through the source code in `node_modules/effect/src`.
 
 ## Conventions
 

@@ -2,14 +2,15 @@
 // reloads (core/src/aisdk.ts `sdks`/`languages` maps are never cleared), so a model created by an older plugin
 // generation must still reach the live runtime, and reloads must never leave two vibe processes behind.
 import { afterEach, describe, expect, test } from "bun:test"
-import type { Plugin } from "@opencode/plugin"
-import { createPlugin } from "../src/plugin"
+import type { Plugin } from "@opencode/plugin/effect"
+import { Effect } from "effect"
+import { createPlugin, runEffectPlugin } from "../src/plugin"
 import { install, peek, resolve, runtimeKey, type Runtime } from "../src/runtime"
 import { VibeRetryableError } from "../src/sessions"
 import { assistant, fakeClient, fakeEnv, methods, primaryHeaders, received, run, user, type FakeEnv } from "./helpers"
 import { createHost, type FakeOpenCode } from "./support/fake-opencode"
 
-type Ctx = Parameters<Plugin.Plugin["setup"]>[0]
+type Ctx = Parameters<Plugin.Plugin["effect"]>[0]
 
 const hosts: FakeOpenCode[] = []
 afterEach(async () => {
@@ -131,10 +132,11 @@ describe("a plugin reload", () => {
       },
     })
     const ctx = (opencode as any).ctx() as Ctx
-    ;(ctx as any).session.hook = async () => {
-      throw new Error("host refused the hook")
-    }
-    await expect(plugin.setup(ctx)).rejects.toThrow(/host refused the hook/)
+    ;(ctx as any).session.hook = () =>
+      Effect.sync(() => {
+        throw new Error("host refused the hook")
+      })
+    await expect(runEffectPlugin(plugin, ctx)).rejects.toThrow(/host refused the hook/)
     expect(peek(runtimeKey("@yggdraz/opencode-vibe-acp", opencode.directory))).toBeUndefined()
     expect(opencode.clients[0]!.running).toBe(false)
   })

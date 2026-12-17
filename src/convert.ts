@@ -211,7 +211,7 @@ export function toolIdentity(update: ToolCallUpdate): ToolIdentity {
  */
 function streamInput(update: ToolCallUpdate): string {
   const raw = update.rawInput
-  const base = update._meta?.tool_name ?? update.kind
+  const base = update.name ?? update._meta?.tool_name ?? update.kind
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return canonical(toolInput(raw))
   const input: Record<string, unknown> = { ...(raw as Record<string, unknown>) }
   if (input.path === undefined) {

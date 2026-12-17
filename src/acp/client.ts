@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process"
 import {
   AcpRpcError,
   PLUGIN_VERSION,
+  type AgentCapabilities,
   type ClientCapabilities,
   type ContentBlock,
   type ElicitationCreateRequest,
@@ -11,6 +12,9 @@ import {
   type PermissionOption,
   type PermissionRequest,
   type PromptResult,
+  type SessionListResult,
+  type SessionOptionsResult,
+  type SessionSetup,
   type SessionUpdate,
 } from "./types"
 
@@ -70,6 +74,15 @@ export class AcpClient {
   generation = 0
   /** Server capabilities & metadata returned by the latest `initialize` response. */
   serverInfo: InitializeResponse | undefined
+  /** Agent titles reported via `session_info_update` (child sessions included), keyed by ACP session id. */
+  readonly sessionTitles = new Map<string, string | null>()
+  /** Child sessions reported via `subagent_update`, keyed by the child's ACP session id. */
+  readonly subagents = new Map<string, { title?: string | null; description?: string | null }>()
+
+  /** The `agentCapabilities` from the latest `initialize` response — gate optional methods on this. */
+  get agentCapabilities(): AgentCapabilities | undefined {
+    return this.serverInfo?.agentCapabilities
+  }
 
   private child: ChildProcess | undefined
   private starting: Promise<void> | undefined
@@ -83,6 +96,8 @@ export class AcpClient {
   private startedAt = 0
   private stderrTail = ""
   private closed = true
+  /** `modes`/`configOptions` each session started with, to answer agent `session/options` requests. */
+  private optionsBySession = new Map<string, { modes?: SessionSetup["modes"]; configOptions: SessionSetup["configOptions"] | null }>()
 
   constructor(private readonly options: AcpClientOptions = {}) {}
 
@@ -154,6 +169,25 @@ export class AcpClient {
   /** Standard ACP `logout` (vibe-acp 3.2.1+): signs Vibe out and clears its stored credentials. */
   async logout(): Promise<void> {
     await this.request("logout", {})
+  }
+
+  /**
+   * Standard ACP `session/list`. Returns undefined without sending anything when the agent did not
+   * advertise `sessionCapabilities.list` in `initialize`.
+   */
+  async listSessions(cursor?: string): Promise<SessionListResult | undefined> {
+    if (!this.agentCapabilities?.sessionCapabilities?.list) return undefined
+    return this.request<SessionListResult>("session/list", cursor ? { cursor } : {})
+  }
+
+  /** Records the `modes`/`configOptions` a session started with, to answer agent `session/options` requests. */
+  noteSessionSetup(sessionId: string, setup: Pick<SessionSetup, "modes" | "configOptions">) {
+    this.optionsBySession.set(sessionId, { modes: setup.modes, configOptions: setup.configOptions ?? null })
+  }
+
+  /** Last known `modes`/`configOptions` for a session (from `session/new`/`resume` and `config_option_update`). */
+  sessionOptions(sessionId: string): SessionOptionsResult | undefined {
+    return this.optionsBySession.get(sessionId)
   }
 
   listen(sessionId: string, listener: UpdateListener) {

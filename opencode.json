@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "references": {
+    "vibe": {
+      "repository": "mistralai/mistral-vibe",
+      "description": "Mistral Vibe source: the ACP server this plugin drives. Consult for the exact Vibe-side tool schemas, elicitation contract, and event shapes a bridge must match."
+    },
+    "acp": {
+      "repository": "agentclientprotocol/agent-client-protocol",
+      "description": "Agent Client Protocol spec: the JSON-RPC methods and session notifications (session/update, elicitation/create, permission requests) both sides of the bridge must speak."
+    },
+    "opencode": {
+      "repository": "sst/opencode",
+      "description": "OpenCode source: the host app this plugin loads into. Consult for the plugin API (server.ts entry, ctx hooks), the session storage schema the session-audit eval reads (~/.local/share/opencode/opencode.db), and how tool names from the provider stream are recorded in session_part."
+    }
+  }
+}

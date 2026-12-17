@@ -13,15 +13,16 @@ import type { LanguageModelV3, LanguageModelV3Prompt, LanguageModelV3StreamPart 
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { Plugin } from "@opencode/plugin"
-import { createPlugin } from "../src/plugin"
+import type { Plugin } from "@opencode/plugin/effect"
+import { Effect } from "effect"
+import { createPlugin, runEffectPlugin } from "../src/plugin"
 import { KIND_HEADER, SESSION_HEADER } from "../src/model"
 import { assistant, readAll, user } from "../test/helpers"
 
-type Ctx = Parameters<Plugin.Plugin["setup"]>[0]
+type Ctx = Parameters<Plugin.Plugin["effect"]>[0]
 
 class Host {
-  private sdkHooks = new Set<(event: { sdk?: any }) => void>()
+  private sdkHooks = new Set<(event: { sdk?: any }) => Effect.Effect<void>>()
   private sdk: { languageModel(id: string): LanguageModelV3 } | undefined
   private languages = new Map<string, LanguageModelV3>()
   readonly store = new Map<string, unknown>()
@@ -34,22 +35,27 @@ class Host {
       options: { permission: "allow" },
       location: { directory: this.directory },
       storage: {
-        get: async (key: string) => this.store.get(key),
-        set: async (key: string, value: unknown) => void this.store.set(key, structuredClone(value)),
+        get: (key: string) => Effect.sync(() => this.store.get(key)),
+        set: (key: string, value: unknown) => Effect.sync(() => void this.store.set(key, structuredClone(value))),
+        remove: (key: string) => Effect.sync(() => void this.store.delete(key)),
       },
-      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      provider: {
+        transform: () => Effect.sync(() => ({ dispose: Effect.void })),
+        reload: () => Effect.void,
+      },
       aisdk: {
-        hook: async (_name: string, callback: (event: { sdk?: any }) => void) => {
-          this.sdkHooks.add(callback)
-          return { dispose: async () => void this.sdkHooks.delete(callback) }
-        },
+        hook: (_name: string, callback: (event: { sdk?: any }) => Effect.Effect<void>) =>
+          Effect.sync(() => {
+            this.sdkHooks.add(callback)
+            return { dispose: Effect.sync(() => void this.sdkHooks.delete(callback)) }
+          }),
       },
-      session: { hook: async () => ({ dispose: async () => {} }) },
+      session: { hook: () => Effect.sync(() => ({ dispose: Effect.void })) },
     } as unknown as Ctx
   }
 
   async load() {
-    const cleanup = (await createPlugin().setup(this.ctx())) as () => Promise<void>
+    const cleanup = await runEffectPlugin(createPlugin(), this.ctx())
     this.cleanups.push(cleanup)
     return cleanup
   }
@@ -58,7 +64,7 @@ class Host {
   model(id: string): LanguageModelV3 {
     if (!this.sdk) {
       const event: { sdk?: any } = {}
-      for (const hook of this.sdkHooks) hook(event)
+      for (const hook of this.sdkHooks) Effect.runSync(hook(event))
       this.sdk = event.sdk
     }
     let language = this.languages.get(id)

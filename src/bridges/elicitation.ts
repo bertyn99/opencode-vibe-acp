@@ -45,6 +45,11 @@ export class ElicitationBridge {
 
   async handle(request: ElicitationCreateRequest, signal: AbortSignal): Promise<ElicitationResponse> {
     if (signal.aborted) return { action: "cancel" }
+    if (request.mode !== "form") {
+      // url elicitation is not advertised yet (acp-audit A2); decline cleanly if an agent sends it anyway.
+      this.debug?.("elicitation ignored: unsupported mode", { mode: request.mode })
+      return { action: "cancel" }
+    }
     const sessionID = this.opencodeSessionFor(request.sessionId)
     if (!sessionID) {
       this.debug?.("elicitation ignored: unknown session", { acpSessionId: request.sessionId })

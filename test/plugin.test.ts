@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { Effect } from "effect"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import defaultPlugin from "../server"
-import { createPlugin } from "../src/plugin"
+import { createPlugin, runEffectPlugin } from "../src/plugin"
 import { peek, runtimeKey } from "../src/runtime"
 import { KIND_HEADER, SESSION_HEADER } from "../src/model"
 import { createHost, type FakeOpenCode } from "./support/fake-opencode"
@@ -23,7 +24,7 @@ function host(options: Parameters<typeof createHost>[0] = {}, env = fakeEnv(), s
 describe("server entrypoint", () => {
   test("server.ts re-exports the default @yggdraz/opencode-vibe-acp plugin", () => {
     expect(defaultPlugin.id).toBe("@yggdraz/opencode-vibe-acp")
-    expect(typeof defaultPlugin.setup).toBe("function")
+    expect(typeof defaultPlugin.effect).toBe("function")
   })
 })
 
@@ -98,10 +99,11 @@ describe("plugin setup & provider registration", () => {
     const opencode = host()
     const plugin = createPlugin()
     const ctx = opencode.ctx()
-    ;(ctx as any).integration.transform = async () => {
-      throw new Error("IntegrationNotFoundError")
-    }
-    const cleanup = await plugin.setup(ctx)
+    ;(ctx as any).integration.transform = () =>
+      Effect.sync(() => {
+        throw new Error("IntegrationNotFoundError")
+      })
+    const cleanup = await runEffectPlugin(plugin, ctx)
     expect(opencode.providers.get("vibe")).toBeDefined()
     await cleanup?.()
   })
@@ -110,10 +112,11 @@ describe("plugin setup & provider registration", () => {
     const opencode = host()
     const plugin = createPlugin()
     const ctx = opencode.ctx()
-    ;(ctx as any).session.hook = async () => {
-      throw new Error("boom")
-    }
-    await expect(plugin.setup(ctx)).rejects.toThrow("boom")
+    ;(ctx as any).session.hook = () =>
+      Effect.sync(() => {
+        throw new Error("boom")
+      })
+    await expect(runEffectPlugin(plugin, ctx)).rejects.toThrow("boom")
     expect(opencode.mcpDisposeCount).toBe(1)
     expect(peek(runtimeKey("@yggdraz/opencode-vibe-acp", opencode.directory))).toBeUndefined()
   })

@@ -6,6 +6,8 @@ export type JsonObject = Record<string, unknown>
 export type ContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string }
+  /** Inline audio (ACP `AudioContent`, sent when the agent advertises `promptCapabilities.audio`). */
+  | { type: "audio"; data: string; mimeType: string }
   /** Inlined file content (vibe-acp 3.2.2 `prompt_capabilities.embedded_context`): UTF-8 text or a base64 blob. */
   | { type: "resource"; resource: { uri: string; mimeType?: string; text: string } | { uri: string; mimeType?: string; blob: string } }
   /** A file reference vibe resolves itself (URL). */
@@ -99,6 +101,8 @@ export interface ToolRawOutput {
 export interface ToolCallUpdate {
   sessionUpdate: "tool_call" | "tool_call_update"
   toolCallId: string
+  /** ACP v1 top-level programmatic tool name; vibe usually fills only the `_meta.tool_name` extension. */
+  name?: string | null
   status?: ToolStatus
   kind?: string
   title?: string
@@ -154,7 +158,32 @@ export interface AvailableCommandsUpdate {
   availableCommands?: AvailableCommand[]
 }
 
-/** Any other `session/update` (session info, mode...). */
+/** `session_update: "session_info_update"`: agent-reported session metadata (title, updatedAt). */
+export interface SessionInfoUpdate {
+  sessionUpdate: "session_info_update"
+  title?: string | null
+  updatedAt?: string | null
+}
+
+/** `session_update: "notice"`: fire-and-forget user-facing message (only sent when we advertise `session.notices`). */
+export interface NoticeUpdate {
+  sessionUpdate: "notice"
+  severity?: "info" | "warning" | "error" | (string & {})
+  title?: string
+  description?: string | null
+}
+
+/** `session_update: "subagent_update"`: lifecycle of a child session (sent when we advertise `subagents`). */
+export interface SubagentUpdate {
+  sessionUpdate: "subagent_update"
+  sessionId?: string
+  title?: string | null
+  description?: string | null
+  state?: { update?: SessionUpdate } | null
+  cwd?: string | null
+}
+
+/** Any other `session/update` (mode...). */
 export interface OtherUpdate {
   sessionUpdate: string
 }
@@ -166,17 +195,83 @@ export type SessionUpdate =
   | ConfigOptionUpdate
   | PlanUpdate
   | AvailableCommandsUpdate
+  | SessionInfoUpdate
+  | NoticeUpdate
+  | SubagentUpdate
   | OtherUpdate
 
 export interface ClientCapabilities {
   fs?: { readTextFile?: boolean; writeTextFile?: boolean }
   terminal?: boolean
-  elicitation?: { form?: Record<string, never> }
+  session?: {
+    /** Advertise `{}` to receive live user-facing `notice` session updates. */
+    notices?: Record<string, never>
+    [key: string]: unknown
+  }
+  /** Advertise `{}` so the agent may announce child sessions (`subagent_update`, session references in tool calls). */
+  subagents?: Record<string, never>
+  elicitation?: { form?: Record<string, never>; url?: Record<string, never> }
   _meta?: {
     "browser-auth-delegated"?: boolean
     "terminal-auth"?: boolean
     [key: string]: unknown
   }
+}
+
+/** `sessionCapabilities` subset of the agent's `initialize` response (ACP v1 `AgentCapabilities`). */
+export interface AgentSessionCapabilities {
+  list?: Record<string, never>
+  delete?: Record<string, never>
+  close?: Record<string, never>
+  resume?: Record<string, never>
+  title?: Record<string, never>
+  options?: Record<string, never>
+  additionalDirectories?: Record<string, never>
+  systemPrompt?: Record<string, never>
+  notices?: Record<string, never>
+  [key: string]: unknown
+}
+
+export interface AgentCapabilities {
+  loadSession?: boolean
+  promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean }
+  mcpCapabilities?: { http?: boolean; sse?: boolean }
+  sessionCapabilities?: AgentSessionCapabilities
+  auth?: unknown
+  _meta?: Record<string, unknown>
+}
+
+/** One entry of `session/list`. */
+export interface SessionInfo {
+  sessionId: string
+  cwd: string
+  additionalDirectories?: string[]
+  title?: string | null
+  updatedAt?: string | null
+}
+
+export interface SessionListResult {
+  sessions?: SessionInfo[]
+  nextCursor?: string | null
+}
+
+/** Response of `session/options` (a snapshot of the config options a session would start with). */
+export interface SessionOptionsResult {
+  modes?: SessionSetup["modes"]
+  configOptions?: ConfigOption[] | null
+}
+
+/** `systemPrompt` on session setup requests: content blocks plus the combine mode (always `append` here). */
+export interface SystemPromptPayload {
+  mode: "append"
+  content: { type: "text"; text: string }[]
+}
+
+/** One entry of `NewSessionRequest.configOptions` (ACP `InitialSessionConfigOption`): a `set_config_option` call without `sessionId`. */
+export interface InitialSessionConfigOption {
+  configId: string
+  value: string
+  type?: string
 }
 
 export interface AuthMethodInfo {
@@ -188,7 +283,7 @@ export interface AuthMethodInfo {
 
 export interface InitializeResponse {
   protocolVersion?: number
-  agentCapabilities?: Record<string, unknown>
+  agentCapabilities?: AgentCapabilities
   agentInfo?: { name?: string; version?: string; title?: string }
   authMethods?: AuthMethodInfo[]
 }
@@ -202,7 +297,7 @@ export type ElicitationProperty =
   | { type: "string"; title?: string; description?: string; oneOf?: ElicitationOption[] }
   | { type: "array"; title?: string; description?: string; items?: { anyOf?: ElicitationOption[] } }
 
-export interface ElicitationCreateRequest {
+export interface FormElicitationCreateRequest {
   message: string
   mode: "form"
   sessionId: string
@@ -214,8 +309,19 @@ export interface ElicitationCreateRequest {
   }
 }
 
+/** URL elicitation: the client directs the user to `url` and answers once they are on their way. */
+export interface UrlElicitationCreateRequest {
+  mode: "url"
+  url: string
+  message?: string
+  sessionId?: string
+  elicitationId?: string
+}
+
+export type ElicitationCreateRequest = FormElicitationCreateRequest | UrlElicitationCreateRequest
+
 export type ElicitationResponse =
-  | { action: "accept"; content: Record<string, string | string[]> }
+  | { action: "accept"; content?: Record<string, string | string[]> }
   | { action: "cancel" | "decline" }
 
 export interface FsReadTextFileRequest {

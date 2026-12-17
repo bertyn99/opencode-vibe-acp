@@ -179,7 +179,9 @@ export class VibeSessions {
   async rename(sessionID: string, title: string): Promise<void> {
     const record = await this.load(sessionID)
     if (!record) return
-    await this.client.request("_session/set_title", { sessionId: record.acpSessionId, title }).catch(() => {})
+    const clean = sanitizeTitle(title)
+    if (!clean) return
+    await this.client.request("_session/set_title", { sessionId: record.acpSessionId, title: clean }).catch(() => {})
   }
 
   /** Sets the Vibe session mode of an OpenCode session; returns the applied mode, or undefined when it has no conversation. */
@@ -647,6 +649,20 @@ export class VibeSessions {
     })
     return next
   }
+}
+
+/**
+ * A title OpenCode derives from the first reply can be a raw error string when title generation ran
+ * through a failing bridge (e.g. `MCP server 'x' failed to connect: mcp_transport_failed...`).
+ * Those must not become the Vibe conversation's name; a real title that merely mentions an error stays.
+ */
+const ERROR_TITLE = /mcp_transport_failed|failed to connect|(^|\s)error:/i
+
+/** The title to store on the Vibe side, or undefined when the OpenCode title is an error string / empty. Exported for tests. */
+export function sanitizeTitle(title: string): string | undefined {
+  const trimmed = title.replace(/\s+/g, " ").trim()
+  if (!trimmed || ERROR_TITLE.test(trimmed)) return undefined
+  return trimmed.slice(0, 200)
 }
 
 /** `-32602 Session not found` is Vibe's way of saying the recorded conversation is gone. */

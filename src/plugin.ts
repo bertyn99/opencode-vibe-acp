@@ -1,4 +1,6 @@
-import type { Plugin, PluginOptions } from "@opencode/plugin"
+import type { PluginOptions } from "@opencode/plugin"
+import { Plugin } from "@opencode/plugin/effect"
+import { Cause, Effect, Exit, Scope, Stream } from "effect"
 import { buildClientCapabilities } from "./acp/capabilities"
 import { AcpClient, choosePermission, type AcpClientOptions, type PermissionOutcome } from "./acp/client"
 import { AcpRpcError, AUTH_CHECK_RETRYABLE_CODE, AUTH_REQUIRED_CODE, type AcpMcpServer, type PermissionRequest } from "./acp/types"
@@ -21,11 +23,20 @@ import { install, peek, resolve, runtimeKey, type Runtime } from "./runtime"
 import { VibeRetryableError, VibeSessions } from "./sessions"
 import type { SessionRecord } from "./sync/decide"
 
-type VibePlugin = Plugin.Plugin
-
 export const PLUGIN_ID = "@yggdraz/opencode-vibe-acp"
 
 const CATALOG_KEY = "catalog.v2"
+
+/**
+ * The plugin definition OpenCode's V2 loader accepts: `{ id, effect }` (packages/core/src/plugin/module.ts
+ * decodes the default export as `{ id, effect }` or `{ id, setup }`). The effect keeps a real error channel:
+ * the loader runs it in a forked activation scope and records a failure as plugin state `"failed"`
+ * (packages/core/src/plugin.ts), exactly like a rejected promise `setup`.
+ */
+export type VibeEffectPlugin = {
+  readonly id: string
+  readonly effect: (ctx: Plugin.Context) => Effect.Effect<void, unknown, Scope.Scope>
+}
 
 /** Top-level entries of the real Vibe home that are volatile (locks, logs, caches) and must never be mirrored. */
 const VOLATILE_HOME_ENTRIES = new Set(["logs", "cache", "locks", "skills-registry-cache"])
@@ -224,413 +235,470 @@ export function retryDecision(error: unknown, attempt: number): { retry: true; d
   return retryable && attempt <= 2 ? { retry: true, delay: 2000 } : { retry: false }
 }
 
-export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin {
-  const createClient = dependencies.createClient ?? ((options) => new AcpClient(options))
-  return {
-    id: PLUGIN_ID,
-    async setup(ctx) {
-      const options = readOptions(ctx.options)
-      const cwd = ctx.location.directory
-      const command = resolveVibeAcpCommand(options.command)
-      const debug = options.debug
-        ? (message: string, data?: unknown) =>
-            console.error(`[@yggdraz/opencode-vibe-acp] ${message}`, data === undefined ? "" : (JSON.stringify(data)?.slice(0, 300) ?? ""))
-        : undefined
+/** Minimal shape of a host event this plugin reacts to (the typed stream is narrowed at the call site). */
+type HostEvent = { type: string; location?: { directory: string }; data: Record<string, any> }
 
-      // Hand OpenCode's MCP servers (remote HTTP and local stdio) to vibe-acp in ACP wire format — accepted
-      // on session/new and session/resume since vibe-acp 3.2 — so Vibe can call the same servers OpenCode would.
-      // Best-effort: a listing failure never blocks startup.
-      const mcpServers: AcpMcpServer[] = []
-      let mcpRegistration: { dispose: () => Promise<void> } | undefined
-      try {
-        mcpRegistration = await ctx.mcp.transform((editor) => {
+function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Effect.Effect<void, unknown, Scope.Scope> {
+  const createClient = dependencies.createClient ?? ((options) => new AcpClient(options))
+  return Effect.gen(function* () {
+    const options = readOptions(ctx.options)
+    const cwd = ctx.location.directory
+    const command = resolveVibeAcpCommand(options.command)
+    const debug = options.debug
+      ? (message: string, data?: unknown) =>
+          console.error(`[@yggdraz/opencode-vibe-acp] ${message}`, data === undefined ? "" : (JSON.stringify(data)?.slice(0, 300) ?? ""))
+      : undefined
+
+    // Hand OpenCode's MCP servers (remote HTTP and local stdio) to vibe-acp in ACP wire format — accepted
+    // on session/new and session/resume since vibe-acp 3.2 — so Vibe can call the same servers OpenCode would.
+    // Best-effort: a listing failure never blocks startup. The registration is scope-owned: the loader
+    // closes the plugin scope on unload/reload (and on a failed setup), which disposes it.
+    const mcpServers: AcpMcpServer[] = []
+    if (ctx.mcp) {
+      yield* ctx.mcp
+        .transform((editor) => {
           mcpServers.splice(0, mcpServers.length, ...toAcpMcpServers(editor.list() as unknown as (readonly [string, McpServerLike])[]))
         })
-      } catch {
-        // sessions are created without extra MCP servers
-      }
+        .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+    }
 
-      // The child process is spawned lazily by the first request, never at startup.
-      // A user-supplied home is used as-is and never removed; otherwise we mirror the real home into a temp dir we
-      // own (falling back to a fresh empty one) and clean it up on dispose.
-      const mirrored = options.probeHome === undefined ? mirrorProbeHome() : undefined
-      const ownedProbeHome = options.probeHome === undefined ? mirrored ?? mkdtempSync(join(tmpdir(), "opencode-vibe-probe-")) : undefined
-      const probeHome = options.probeHome ?? ownedProbeHome!
-      // `permission: "ask"` routes Vibe's permission requests through OpenCode's own prompt; probe and
-      // throwaway conversations have no OpenCode session, so those fall back to a one-time auto-allow.
-      const onPermission =
-        options.permission === "ask"
-          ? async (request: PermissionRequest): Promise<PermissionOutcome> => {
-              const opencodeId = sessions.opencodeSessionFor(request.sessionId)
-              if (!opencodeId) return choosePermission(request, "allow")
-              try {
-                await ctx.permission.assert({
+    // The child process is spawned lazily by the first request, never at startup.
+    // A user-supplied home is used as-is and never removed; otherwise we mirror the real home into a temp dir we
+    // own (falling back to a fresh empty one) and clean it up on dispose.
+    const mirrored = options.probeHome === undefined ? mirrorProbeHome() : undefined
+    const ownedProbeHome = options.probeHome === undefined ? mirrored ?? mkdtempSync(join(tmpdir(), "opencode-vibe-probe-")) : undefined
+    const probeHome = options.probeHome ?? ownedProbeHome!
+    // `permission: "ask"` routes Vibe's permission requests through OpenCode's own prompt; probe and
+    // throwaway conversations have no OpenCode session, so those fall back to a one-time auto-allow.
+    let sessions!: VibeSessions
+    const onPermission =
+      options.permission === "ask"
+        ? async (request: PermissionRequest): Promise<PermissionOutcome> => {
+            const opencodeId = sessions.opencodeSessionFor(request.sessionId)
+            if (!opencodeId) return choosePermission(request, "allow")
+            try {
+              await Effect.runPromise(
+                ctx.permission.assert({
                   sessionID: opencodeId,
                   action: "vibe requests permission for a tool call",
                   resources: request.toolCall?.toolCallId ? [request.toolCall.toolCallId] : [],
                   metadata: { toolCall: request.toolCall ?? null, options: request.options ?? [] },
-                } as never)
-                return choosePermission(request, "allow")
-              } catch {
-                return choosePermission(request, "deny")
-              }
+                } as never),
+              )
+              return choosePermission(request, "allow")
+            } catch {
+              return choosePermission(request, "deny")
             }
-          : undefined
-      let sessions!: VibeSessions
-      const agentMode = new AgentModeBridge({
-        enabled: options.syncAgentMode,
-        defaultMode: VALID_MODES.has(options.mode as VibeMode) ? (options.mode as VibeMode) : undefined,
-        agentModeMap: options.agentModeMap,
-        debug,
-      })
-      const elicitation =
-        options.elicitation !== false && ctx.session.form
-          ? new ElicitationBridge(ctx.session as { form: NonNullable<typeof ctx.session.form> }, (acpId) =>
-              sessions.opencodeSessionFor(acpId), debug)
-          : undefined
-      const clientIo =
-        options.delegateTools?.fs || options.delegateTools?.terminal
-          ? new ClientIoBridge({
-              fs: options.delegateTools.fs,
-              terminal: options.delegateTools.terminal,
-              defaultCwd: cwd,
-              debug,
-            })
-          : undefined
-
-      let disposed = false
-
-      let configRefreshTimer: ReturnType<typeof setTimeout> | undefined
-      const refreshCatalog = async () => {
-        if (disposed) return
-        const models = await probeCatalog(probeClient, cwd, debug)
-        if (!models || disposed) return
-        await catalog.update(withLimit(disambiguateNames(models)), { authoritative: mirrored !== undefined })
-      }
-      const scheduleCatalogRefresh = () => {
-        if (disposed) return
-        clearTimeout(configRefreshTimer)
-        configRefreshTimer = setTimeout(() => {
-          void refreshCatalog().catch((error) => debug?.("config refresh failed", String(error)))
-        }, 250)
-        configRefreshTimer.unref?.()
-      }
-
-      const retryingBySession = new Map<string, { category?: string; detail?: string }>()
-      const client = createClient({
-        command,
-        permission: options.permission === "ask" ? "allow" : options.permission,
-        onPermission,
-        clientCapabilities: buildClientCapabilities({
-          elicitation: elicitation !== undefined,
-          auth: true,
-          delegateTools: options.delegateTools,
-        }),
-        onElicitation: elicitation ? (req, signal) => elicitation.handle(req, signal) : undefined,
-        onClientTool: clientIo ? (method, params, signal) => clientIo.handle(method, params, signal) : undefined,
-        onUpdate: (acpSessionId) => {
-          const ocId = sessions.opencodeSessionFor(acpSessionId)
-          if (ocId) retryingBySession.delete(ocId)
-        },
-        onNotification: (method, params) => {
-          if (method === "_session/retrying") {
-            const payload = params as { sessionId?: string; category?: string; detail?: string } | undefined
-            if (payload?.sessionId) {
-              const ocId = sessions.opencodeSessionFor(payload.sessionId)
-              if (ocId) retryingBySession.set(ocId, { category: payload.category, detail: payload.detail })
-            }
-            debug?.("vibe retrying", params)
-          } else if (method === "_config/changed") {
-            scheduleCatalogRefresh()
           }
-        },
-        cwd,
-        debug,
-      })
-      const probeClient = createClient({
-        command,
-        permission: options.permission === "ask" ? "allow" : options.permission,
-        clientCapabilities: buildClientCapabilities(),
-        cwd,
-        env: { ...process.env, VIBE_HOME: probeHome },
-        debug,
-      })
-
-      // Vibe's model catalogue cache (mirrored with the home) states each model's real window and compaction
-      // threshold — the number the Vibe CLI shows context use against. Applying it at startup replaces
-      // placeholder sizes (and values learned from an older Vibe routing) before the picker is ever built.
-      const withLimit = (models: CatalogModel[]): CatalogModel[] => {
-        const limits = readCatalogueLimits(probeHome)
-        const hidden = new Set(readHiddenModels(probeHome) ?? [])
-        return models.map((model) => ({
-          ...model,
-          ...(limits?.has(model.id) ? { context: limits.get(model.id) } : {}),
-          ...(hidden.has(model.id) ? { hidden: true } : {}),
-        }))
-      }
-      const catalog = createCatalog(
-        withLimit(disambiguateNames(readCatalog(await ctx.storage.get(CATALOG_KEY)) ?? [...DEFAULT_CATALOG])),
-        async (next) => {
-          await ctx.storage.set(CATALOG_KEY, serializeCatalog(next))
-          await ctx.provider.reload()
-        },
-        debug,
-      )
-
-      sessions = new VibeSessions(
-        client,
-        {
-          get: (key) => ctx.storage.get(key),
-          set: (key, value: SessionRecord) => ctx.storage.set(key, value as unknown as Parameters<typeof ctx.storage.set>[1]),
-          remove: (key) => ctx.storage.remove(key),
-        },
-        {
-          cwd,
-          mcpServers,
-          debug,
-          mode: options.mode,
-          resolveInitialMode: (sessionID, headerAgent) => agentMode.initialModeFor(sessionID, headerAgent),
-          catalog: catalog.find,
-          // Looks up which thinking levels each model offers, once, without sending any prompt. Duplicate display
-          // names (the free and paid GLM 5.3 Flash are both "GLM 5.3 Flash (Mistral Hosted)") get distinct names so
-          // the picker shows which entry is which.
-          onChatSession: discoverOnce(
-            async () => {
-              const models = await probeCatalog(probeClient, cwd, debug)
-              return models ? withLimit(disambiguateNames(models)) : models
+        : undefined
+    const agentMode = new AgentModeBridge({
+      enabled: options.syncAgentMode,
+      defaultMode: VALID_MODES.has(options.mode as VibeMode) ? (options.mode as VibeMode) : undefined,
+      agentModeMap: options.agentModeMap,
+      debug,
+    })
+    const elicitation =
+      options.elicitation !== false && ctx.session.form
+        ? new ElicitationBridge(
+            {
+              form: {
+                create: (input) => Effect.runPromise(ctx.session.form.create(input as never)),
+                cancel: (input) => Effect.runPromise(ctx.session.form.cancel(input as never)),
+              },
             },
-            (models) => catalog.update(models, { authoritative: mirrored !== undefined }),
+            (acpId) => sessions.opencodeSessionFor(acpId),
             debug,
-          ),
-        },
-      )
-
-      const rewind = new RewindBridge(client, sessions, debug)
-      let authHandle: AuthIntegrationHandle | undefined
-
-      // Forward OpenCode session deletions to Vibe (ACP `session/delete`, vibe-acp 3.2.1+), so the
-      // Vibe-side conversation does not linger after the OpenCode session is gone.
-      const events = new AbortController()
-      void (async () => {
-        try {
-          for await (const event of ctx.event.subscribe({
-            types: [
-              "session.deleted",
-              "session.forked",
-              "session.renamed",
-              "session.agent.selected",
-              "session.revert.committed",
-              "form.replied",
-              "form.cancelled",
-            ],
-            signal: events.signal,
-          })) {
-            // Forms are settled by ID, and OpenCode stamps form events with the location that owns the
-            // form rather than this plugin instance's directory. Answer before the guard so a reply
-            // still settles the pending `elicitation/create` instead of leaving the ACP turn hanging.
-            if (event.type === "form.replied") {
-              elicitation?.onFormReplied(event.data as { id?: string; answer?: Record<string, unknown> })
-              continue
-            }
-            if (event.type === "form.cancelled") {
-              elicitation?.onFormCancelled(event.data as { id?: string })
-              continue
-            }
-            if (event.location && event.location.directory !== cwd) continue
-            if (event.type === "session.deleted") {
-              retryingBySession.delete(event.data.sessionID)
-              agentMode.clearSession(event.data.sessionID)
-              const acpId = await sessions.forget(event.data.sessionID).catch(() => undefined)
-              if (acpId) clientIo?.disposeSession(acpId)
-            } else if (event.type === "session.forked") {
-              await sessions.fork(event.data.sessionID, event.data.parentID).catch(() => {})
-            } else if (event.type === "session.renamed") {
-              await sessions.rename(event.data.sessionID, event.data.title).catch(() => {})
-            } else if (event.type === "session.agent.selected") {
-              await agentMode
-                .onAgentSelected(event.data.sessionID, event.data.agent, (id, m) => sessions.setMode(id, m))
-                .catch(() => {})
-            } else if (event.type === "session.revert.committed") {
-              const data = event.data as { sessionID?: string; to?: string }
-              if (data.sessionID && data.to) {
-                await rewind.onRevertCommitted(data.sessionID, data.to).catch(() => {})
-              }
-            }
-          }
-        } catch {
-          // the event stream ends on dispose
-        }
-      })()
-
-      const runtime: Runtime = {
-        run: async (request) => {
-          try {
-            const outcome = await sessions.run(request)
-            void authHandle?.clearStatus()
-            return outcome
-          } catch (error) {
-            if (error instanceof AcpRpcError && error.code === AUTH_REQUIRED_CODE) {
-              void authHandle?.reportAuthRequired(error.message)
-            }
-            throw error
-          } finally {
-            if (request.sessionID) retryingBySession.delete(request.sessionID)
-          }
-        },
-        model: catalog.find,
-        // The context window comes from `usage_update.size`; `toModel` reads it back on the next provider reload.
-        learn: (modelId, context) => catalog.learn(modelId, context),
-        disposed: () => disposed,
-        dispose: async () => {
-          if (disposed) return
-          disposed = true
-          clearTimeout(configRefreshTimer)
-          events.abort()
-          elicitation?.dispose()
-          clientIo?.dispose()
-          sessions.dispose()
-          await Promise.allSettled([client.dispose(), probeClient.dispose()])
-          if (ownedProbeHome) removeProbeHome(ownedProbeHome, debug)
-        },
-      }
-      // From here on this generation owns the project's runtime; the previous one (if any) is retired.
-      const key = runtimeKey(PLUGIN_ID, cwd)
-      const release = install(key, runtime)
-
-      const noopRegistration = { dispose: async () => {} }
-      const optionalRegistration = async (label: string, register: () => Promise<{ dispose: () => Promise<void> }>) => {
-        try {
-          return await register()
-        } catch (error) {
-          debug?.(`${label} registration failed`, String(error))
-          return noopRegistration
-        }
-      }
-
-      const registrations = await Promise.all([
-        ctx.provider.transform((editor) => {
-          editor.add({
-            info: {
-              id: PROVIDER_ID,
-              name: PROVIDER_NAME,
-              // Vibe manages its own credentials via vibe-acp (~/.vibe/), so it stays enabled
-              // even before/without an OpenCode-stored credential for the `vibe` integration.
-              activation: "enabled",
-              package: PROVIDER_PACKAGE,
-            } as Parameters<typeof editor.add>[0]["info"],
-            models: catalog.current().map(toModel),
+          )
+        : undefined
+    const clientIo =
+      options.delegateTools?.fs || options.delegateTools?.terminal
+        ? new ClientIoBridge({
+            fs: options.delegateTools.fs,
+            terminal: options.delegateTools.terminal,
+            defaultCwd: cwd,
+            debug,
           })
-        }),
-        ctx.aisdk.hook(
-          "sdk",
-          (event) => {
-            // OpenCode keeps this SDK (and the models it makes) for as long as the project is open, across plugin
-            // reloads, so nothing here may capture this generation's client or sessions: look them up per call.
-            event.sdk = {
-              languageModel: (modelID: string) =>
-                new VibeLanguageModel(modelID, {
-                  run: (request) => resolve(key).run(request),
-                  model: (id) => peek(key)?.model(id),
-                  learn: (id, context) => peek(key)?.learn(id, context),
-                }),
-            }
-          },
-          { providerID: PROVIDER_ID },
-        ),
-        ctx.session.hook(
-          "model.request",
-          (event) => {
-            // The kind is the only thing OpenCode does not already send. It sets `x-opencode-session-id` itself
-            // (session/model-request.ts); repeating it here is a harmless fallback should that ever change.
-            event.headers[KIND_HEADER] = event.kind
-            event.headers[SESSION_HEADER] = event.sessionID
-            if ("agent" in event && typeof (event as { agent?: unknown }).agent === "string") {
-              event.headers[AGENT_HEADER] = (event as { agent: string }).agent
-            }
-          },
-          { providerID: MODEL_PROVIDER },
-        ),
-        // Replaying a failed step would repeat Vibe's side effects (file writes, commands) and permanent auth
-        // errors — but a pre-delivery retryable failure (resume unverified, sign-in not checkable right now)
-        // sent nothing to the model, so a bounded retry is safe.
-        optionalRegistration("prompt hook", () =>
-          ctx.session.hook("prompt", (event) => {
-            sessions.notePromptMessage(event.sessionID, event.messageID)
+        : undefined
+
+    let disposed = false
+
+    let configRefreshTimer: ReturnType<typeof setTimeout> | undefined
+    const refreshCatalog = async () => {
+      if (disposed) return
+      const models = await probeCatalog(probeClient, cwd, debug)
+      if (!models || disposed) return
+      await catalog.update(withLimit(disambiguateNames(models)), { authoritative: mirrored !== undefined })
+    }
+    const scheduleCatalogRefresh = () => {
+      if (disposed) return
+      clearTimeout(configRefreshTimer)
+      configRefreshTimer = setTimeout(() => {
+        void refreshCatalog().catch((error) => debug?.("config refresh failed", String(error)))
+      }, 250)
+      configRefreshTimer.unref?.()
+    }
+
+    const retryingBySession = new Map<string, { category?: string; detail?: string }>()
+    const client = createClient({
+      command,
+      permission: options.permission === "ask" ? "allow" : options.permission,
+      onPermission,
+      clientCapabilities: buildClientCapabilities({
+        elicitation: elicitation !== undefined,
+        auth: true,
+        delegateTools: options.delegateTools,
+      }),
+      onElicitation: elicitation ? (req, signal) => elicitation.handle(req, signal) : undefined,
+      onClientTool: clientIo ? (method, params, signal) => clientIo.handle(method, params, signal) : undefined,
+      onUpdate: (acpSessionId) => {
+        const ocId = sessions.opencodeSessionFor(acpSessionId)
+        if (ocId) retryingBySession.delete(ocId)
+      },
+      onNotification: (method, params) => {
+        if (method === "_session/retrying") {
+          const payload = params as { sessionId?: string; category?: string; detail?: string } | undefined
+          if (payload?.sessionId) {
+            const ocId = sessions.opencodeSessionFor(payload.sessionId)
+            if (ocId) retryingBySession.set(ocId, { category: payload.category, detail: payload.detail })
+          }
+          debug?.("vibe retrying", params)
+        } else if (method === "_config/changed") {
+          scheduleCatalogRefresh()
+        }
+      },
+      cwd,
+      debug,
+    })
+    const probeClient = createClient({
+      command,
+      permission: options.permission === "ask" ? "allow" : options.permission,
+      clientCapabilities: buildClientCapabilities(),
+      cwd,
+      env: { ...process.env, VIBE_HOME: probeHome },
+      debug,
+    })
+
+    // Vibe's model catalogue cache (mirrored with the home) states each model's real window and compaction
+    // threshold — the number the Vibe CLI shows context use against. Applying it at startup replaces
+    // placeholder sizes (and values learned from an older Vibe routing) before the picker is ever built.
+    const withLimit = (models: CatalogModel[]): CatalogModel[] => {
+      const limits = readCatalogueLimits(probeHome)
+      const hidden = new Set(readHiddenModels(probeHome) ?? [])
+      return models.map((model) => ({
+        ...model,
+        ...(limits?.has(model.id) ? { context: limits.get(model.id) } : {}),
+        ...(hidden.has(model.id) ? { hidden: true } : {}),
+      }))
+    }
+    const catalog = createCatalog(
+      withLimit(disambiguateNames(readCatalog(yield* ctx.storage.get(CATALOG_KEY)) ?? [...DEFAULT_CATALOG])),
+      (next) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            yield* ctx.storage.set(CATALOG_KEY, serializeCatalog(next) as never)
+            yield* ctx.provider.reload()
           }),
         ),
-        ...(options.nativeCompaction !== false
-          ? [
-              optionalRegistration("compaction hook", () =>
-                ctx.session.hook(
-                  "compaction",
-                  async (event) => {
-                    await handleNativeCompaction(event, sessions, debug)
-                  },
-                  { providerID: PROVIDER_ID },
-                ),
-              ),
-            ]
-          : []),
-        ctx.session.hook(
-          "retry",
-          (event) => {
-            event.decision = retryDecision(event.error, event.attempt)
+      debug,
+    )
+
+    sessions = new VibeSessions(
+      client,
+      {
+        get: (key) => Effect.runPromise(ctx.storage.get(key)),
+        set: (key, value: SessionRecord) => Effect.runPromise(ctx.storage.set(key, value as never)),
+        remove: (key) => Effect.runPromise(ctx.storage.remove(key)),
+      },
+      {
+        cwd,
+        mcpServers,
+        debug,
+        mode: options.mode,
+        resolveInitialMode: (sessionID, headerAgent) => agentMode.initialModeFor(sessionID, headerAgent),
+        catalog: catalog.find,
+        // Looks up which thinking levels each model offers, once, without sending any prompt. Duplicate display
+        // names (the free and paid GLM 5.3 Flash are both "GLM 5.3 Flash (Mistral Hosted)") get distinct names so
+        // the picker shows which entry is which.
+        onChatSession: discoverOnce(
+          async () => {
+            const models = await probeCatalog(probeClient, cwd, debug)
+            return models ? withLimit(disambiguateNames(models)) : models
           },
-          { providerID: PROVIDER_ID },
+          (models) => catalog.update(models, { authoritative: mirrored !== undefined }),
+          debug,
         ),
-        // `titleModel`: route title generation to a cheaper Vibe model instead of the active chat model.
-        ...(options.titleModel
-          ? [
-              ctx.session.hook(
-                "experimental.model.resolve",
-                (event) => {
-                  if (event.kind === "title") event.model = { providerID: PROVIDER_ID, id: options.titleModel! } as typeof event.model
-                },
-                { providerID: PROVIDER_ID },
-              ),
-            ]
-          : []),
-        optionalRegistration("auth integration", async () => {
-          authHandle = await registerAuthIntegration({
-            ctx,
-            client,
-            debug,
-            onAuthenticated: refreshCatalog,
-          })
-          return authHandle
+      },
+    )
+
+    const rewind = new RewindBridge(client, sessions, debug)
+    let authHandle: AuthIntegrationHandle | undefined
+
+    // Forward OpenCode session events to Vibe. The stream is consumed by a fiber forked into the plugin
+    // scope, so unload/reload interrupts it automatically — no AbortController like the promise API needed.
+    const handleEvent = async (event: HostEvent) => {
+      if (disposed) return
+      // Forms are settled by ID, and OpenCode stamps form events with the location that owns the
+      // form rather than this plugin instance's directory. Answer before the guard so a reply
+      // still settles the pending `elicitation/create` instead of leaving the ACP turn hanging.
+      if (event.type === "form.replied") {
+        elicitation?.onFormReplied(event.data as { id?: string; answer?: Record<string, unknown> })
+        return
+      }
+      if (event.type === "form.cancelled") {
+        elicitation?.onFormCancelled(event.data as { id?: string })
+        return
+      }
+      if (event.location && event.location.directory !== cwd) return
+      if (event.type === "session.deleted") {
+        // Forward deletions to Vibe (ACP `session/delete`, vibe-acp 3.2.1+), so the Vibe-side
+        // conversation does not linger after the OpenCode session is gone.
+        retryingBySession.delete(event.data.sessionID as string)
+        agentMode.clearSession(event.data.sessionID as string)
+        const acpId = await sessions.forget(event.data.sessionID as string).catch(() => undefined)
+        if (acpId) clientIo?.disposeSession(acpId)
+      } else if (event.type === "session.forked") {
+        await sessions.fork(event.data.sessionID as string, event.data.parentID as string).catch(() => {})
+      } else if (event.type === "session.renamed") {
+        await sessions.rename(event.data.sessionID as string, event.data.title as string).catch(() => {})
+      } else if (event.type === "session.agent.selected") {
+        await agentMode
+          .onAgentSelected(event.data.sessionID as string, event.data.agent as string, (id, m) => sessions.setMode(id, m))
+          .catch(() => {})
+      } else if (event.type === "session.revert.committed") {
+        const data = event.data as { sessionID?: string; to?: string }
+        if (data.sessionID && data.to) {
+          await rewind.onRevertCommitted(data.sessionID, data.to).catch(() => {})
+        }
+      }
+    }
+    if (ctx.event) {
+      yield* ctx.event
+        .subscribe({
+          types: [
+            "session.deleted",
+            "session.forked",
+            "session.renamed",
+            "session.agent.selected",
+            "session.revert.committed",
+            "form.replied",
+            "form.cancelled",
+          ],
+        })
+        .pipe(
+          Stream.runForEach((event) =>
+            Effect.promise(() => handleEvent(event as unknown as HostEvent)).pipe(Effect.catch(() => Effect.void)),
+          ),
+          // the stream ends when the plugin scope closes
+          Effect.catch(() => Effect.void),
+          Effect.forkScoped,
+        )
+    }
+
+    const runtime: Runtime = {
+      run: async (request) => {
+        try {
+          const outcome = await sessions.run(request)
+          void authHandle?.clearStatus()
+          return outcome
+        } catch (error) {
+          if (error instanceof AcpRpcError && error.code === AUTH_REQUIRED_CODE) {
+            void authHandle?.reportAuthRequired(error.message)
+          }
+          throw error
+        } finally {
+          if (request.sessionID) retryingBySession.delete(request.sessionID)
+        }
+      },
+      model: catalog.find,
+      // The context window comes from `usage_update.size`; `toModel` reads it back on the next provider reload.
+      learn: (modelId, context) => catalog.learn(modelId, context),
+      disposed: () => disposed,
+      dispose: async () => {
+        if (disposed) return
+        disposed = true
+        clearTimeout(configRefreshTimer)
+        elicitation?.dispose()
+        clientIo?.dispose()
+        sessions.dispose()
+        await Promise.allSettled([client.dispose(), probeClient.dispose()])
+        if (ownedProbeHome) removeProbeHome(ownedProbeHome, debug)
+      },
+    }
+    // From here on this generation owns the project's runtime; the previous one (if any) is retired.
+    const key = runtimeKey(PLUGIN_ID, cwd)
+    const release = install(key, runtime)
+    // The loader closes the plugin scope on unload/reload and on a failed setup, which disposes every
+    // registration yielded below and runs this finalizer — the effect-plugin replacement for the
+    // promise API's returned cleanup function.
+    yield* Effect.addFinalizer(() => Effect.promise(() => release()))
+
+    yield* ctx.provider.transform((editor) => {
+      editor.add({
+        info: {
+          id: PROVIDER_ID,
+          name: PROVIDER_NAME,
+          // Vibe manages its own credentials via vibe-acp (~/.vibe/), so it stays enabled
+          // even before/without an OpenCode-stored credential for the `vibe` integration.
+          activation: "enabled",
+          package: PROVIDER_PACKAGE,
+        } as Parameters<typeof editor.add>[0]["info"],
+        models: catalog.current().map(toModel),
+      })
+    })
+
+    yield* ctx.aisdk.hook(
+      "sdk",
+      (event) =>
+        Effect.sync(() => {
+          // OpenCode keeps this SDK (and the models it makes) for as long as the project is open, across plugin
+          // reloads, so nothing here may capture this generation's client or sessions: look them up per call.
+          event.sdk = {
+            languageModel: (modelID: string) =>
+              new VibeLanguageModel(modelID, {
+                run: (request) => resolve(key).run(request),
+                model: (id) => peek(key)?.model(id),
+                learn: (id, context) => peek(key)?.learn(id, context),
+              }),
+          }
         }),
-        // Slash commands: `/vibe-logout`, `/vibe-status`, `/vibe-mode`, `/vibe-usage`, `/vibe-whoami`, `/vibe-reload`, `/vibe-trust`, `/vibe-mcp`, `/vibe-loops`, `/vibe-loglevel`.
-        ctx.command?.transform((editor) => {
-          registerVibeCommands(editor, {
+      { providerID: PROVIDER_ID },
+    )
+
+    yield* ctx.session.hook(
+      "model.request",
+      (event) =>
+        Effect.sync(() => {
+          // The kind is the only thing OpenCode does not already send. It sets `x-opencode-session-id` itself
+          // (session/model-request.ts); repeating it here is a harmless fallback should that ever change.
+          event.headers[KIND_HEADER] = event.kind
+          event.headers[SESSION_HEADER] = event.sessionID
+          if ("agent" in event && typeof (event as { agent?: unknown }).agent === "string") {
+            event.headers[AGENT_HEADER] = (event as { agent: string }).agent
+          }
+        }),
+      { providerID: MODEL_PROVIDER },
+    )
+
+    // Replaying a failed step would repeat Vibe's side effects (file writes, commands) and permanent auth
+    // errors — but a pre-delivery retryable failure (resume unverified, sign-in not checkable right now)
+    // sent nothing to the model, so a bounded retry is safe. Registration failures of the optional hooks
+    // below must not abort setup, so they swallow (with a debug log) instead of failing the plugin.
+    yield* ctx.session
+      .hook("prompt", (event) =>
+        Effect.sync(() => {
+          sessions.notePromptMessage(event.sessionID, event.messageID)
+        }),
+      )
+      .pipe(
+        Effect.catchCause((cause: Cause.Cause<unknown>) =>
+          Effect.sync(() => debug?.("prompt hook registration failed", String(cause))),
+        ),
+      )
+
+    if (options.nativeCompaction !== false) {
+      yield* ctx.session
+        .hook(
+          "compaction",
+          (event) => Effect.promise(() => handleNativeCompaction(event, sessions, debug)),
+          { providerID: PROVIDER_ID },
+        )
+        .pipe(
+          Effect.catchCause((cause: Cause.Cause<unknown>) =>
+            Effect.sync(() => debug?.("compaction hook registration failed", String(cause))),
+          ),
+        )
+    }
+
+    yield* ctx.session.hook(
+      "retry",
+      (event) =>
+        Effect.sync(() => {
+          event.decision = retryDecision(event.error, event.attempt)
+        }),
+      { providerID: PROVIDER_ID },
+    )
+
+    // `titleModel`: route title generation to a cheaper Vibe model instead of the active chat model.
+    if (options.titleModel) {
+      yield* ctx.session.hook(
+        "experimental.model.resolve",
+        (event) =>
+          Effect.sync(() => {
+            if (event.kind === "title") event.model = { providerID: PROVIDER_ID, id: options.titleModel! } as typeof event.model
+          }),
+        { providerID: PROVIDER_ID },
+      )
+    }
+
+    authHandle = yield* registerAuthIntegration({
+      ctx,
+      client,
+      debug,
+      onAuthenticated: refreshCatalog,
+    }).pipe(
+      Effect.catchCause((cause: Cause.Cause<unknown>) => {
+        debug?.("auth integration registration failed", String(cause))
+        return Effect.succeed(undefined)
+      }),
+    )
+
+    // Slash commands: `/vibe-logout`, `/vibe-status`, `/vibe-mode`, `/vibe-usage`, `/vibe-whoami`, `/vibe-reload`, `/vibe-trust`, `/vibe-mcp`, `/vibe-loops`, `/vibe-loglevel`.
+    if (ctx.command) {
+      yield* ctx.command.transform((editor) => {
+        registerVibeCommands(
+          {
+            add: (command) =>
+              editor.add({
+                name: command.name,
+                description: command.description,
+                execute: (input) => Effect.promise(() => command.execute(input as never)),
+              }),
+          },
+          {
             client,
             sessions,
             agentMode,
-            synthetic: async (input) => {
-              await ctx.session.synthetic(input as never)
-            },
+            synthetic: (input) => Effect.runPromise(Effect.asVoid(ctx.session.synthetic(input as never))),
             onReload: refreshCatalog,
             onLogout: async () => {
               await authHandle?.clearStatus()
             },
             retryingFor: (sessionID) => retryingBySession.get(sessionID),
-          })
-        }) ?? Promise.resolve({ dispose: async () => {} }),
-      ]).catch(async (error) => {
-        // A failed setup must not leave a live runtime (and its vibe-acp process) behind.
-        await mcpRegistration?.dispose().catch(() => {})
-        await release()
-        throw error
+          },
+        )
       })
+    }
+  })
+}
 
-      return async () => {
-        await Promise.all([
-          ...(mcpRegistration ? [mcpRegistration.dispose().catch(() => {})] : []),
-          ...registrations.map((registration) => registration.dispose().catch(() => {})),
-        ])
-        await release()
-      }
-    },
+export function createPlugin(dependencies: PluginDependencies = {}): VibeEffectPlugin {
+  return {
+    id: PLUGIN_ID,
+    effect: (ctx) => setupEffect(ctx, dependencies),
   }
 }
 
-export default createPlugin()
+/**
+ * Runs `plugin.effect` the way OpenCode's host loader does (packages/core/src/plugin.ts): in a fresh scope
+ * that owns every registration and finalizer. Returns the unload cleanup. If the effect fails, the scope is
+ * closed with that exit — disposing everything registered so far and running finalizers — and the error
+ * rethrows, mirroring the loader marking the plugin `failed`. Used by the test host and `scripts/reload-live.ts`;
+ * production loading goes through the real loader.
+ */
+export async function runEffectPlugin(plugin: VibeEffectPlugin, ctx: Plugin.Context): Promise<() => Promise<void>> {
+  const scope = Effect.runSync(Scope.make())
+  const exit = await Effect.runPromise(Effect.exit(Effect.provideService(plugin.effect(ctx), Scope.Scope, scope)))
+  if (Exit.isFailure(exit)) {
+    await Effect.runPromise(Scope.close(scope, exit))
+    throw Cause.squash(exit.cause)
+  }
+  return () => Effect.runPromise(Scope.close(scope, Exit.void))
+}
+
+// The loader decodes the default export as `{ id, effect }` and runs `effect` in a forked activation scope,
+// recording a failure as plugin state `"failed"` — so `createPlugin` keeps the real error channel and this
+// casts once at the `define` boundary (`never` in the type is a compile-time ask, not a runtime one).
+export default Plugin.define({
+  id: PLUGIN_ID,
+  effect: (ctx) => createPlugin().effect(ctx) as Effect.Effect<void, never, Scope.Scope>,
+})

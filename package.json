@@ -15,6 +15,8 @@
   },
   "scripts": {
     "test": "bun test",
+    "audit": "bun run scripts/session-audit.ts",
+    "audit:acp": "bun run scripts/acp-audit.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsup && tsc -p tsconfig.build.json",
     "smoke": "bun run scripts/smoke.ts"
@@ -31,6 +33,9 @@
     "mistral-vibe",
     "acp"
   ],
+  "dependencies": {
+    "effect": "^4.1.0"
+  },
   "devDependencies": {
     "@ai-sdk/provider": "4.0.40",
     "@opencode/plugin": "^2.5.1",
