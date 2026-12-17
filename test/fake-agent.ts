@@ -285,6 +285,10 @@ async function prompt(id: unknown, params: any) {
       chunk("recovered")
       return reply(id, { stopReason: "end_turn", usage: usage() })
     }
+    case "notice":
+      update(sessionId, { sessionUpdate: "notice", severity: "warning", title: "Heads up", description: "something happened" })
+      chunk("noted")
+      return reply(id, { stopReason: "end_turn", usage: usage() })
     case "delegate-io": {
       const writeRes = await request("fs/write_text_file", { sessionId, path: control().delegatePath ?? "/tmp/vibe-delegate-test.txt", content: "hello-line1\nhello-line2\nhello-line3\n" })
       const readRes = await request("fs/read_text_file", { sessionId, path: control().delegatePath ?? "/tmp/vibe-delegate-test.txt", line: 2, limit: 1 })

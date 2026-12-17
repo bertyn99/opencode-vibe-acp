@@ -346,6 +346,7 @@ export class FakeOpenCode {
           onClientTool: options.onClientTool,
           onNotification: options.onNotification,
           onUpdate: options.onUpdate,
+          onNotice: options.onNotice,
           debug: options.debug,
           backoffMs: 1,
         })

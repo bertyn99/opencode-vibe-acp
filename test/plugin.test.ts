@@ -208,6 +208,27 @@ describe("plugin commands & events", () => {
     expect(opencode.synthetics.at(-1)!.text).toContain("vibe logout failed:")
   })
 
+  test("main client advertises subagents + session.notices and routes notices to synthetic messages", async () => {
+    const opencode = host()
+    await opencode.load()
+
+    // clients[0] is the main client, clients[1] the model-discovery probe (which advertises nothing).
+    const mainCaps = (opencode.clients[0] as any).options.clientCapabilities
+    expect(mainCaps.subagents).toEqual({})
+    expect(mainCaps.session).toEqual({ notices: {} })
+    const probeCaps = (opencode.clients[1] as any).options.clientCapabilities
+    expect(probeCaps.subagents).toBeUndefined()
+    expect(probeCaps.session).toBeUndefined()
+
+    await opencode.ask("zai-glm-5-3", [user("script:notice")], { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_notice" })
+    for (let i = 0; i < 40 && opencode.synthetics.length === 0; i++) await Bun.sleep(20)
+    expect(opencode.synthetics.at(-1)).toEqual({
+      sessionID: "ses_notice",
+      text: "[vibe warning] Heads up: something happened",
+      resume: false,
+    })
+  })
+
   test("event.subscribe forwards rename, fork, and delete only for matching directory", async () => {
     const opencode = host()
     await opencode.load()

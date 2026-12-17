@@ -3,7 +3,7 @@ import { Plugin } from "@opencode/plugin/effect"
 import { Cause, Effect, Exit, Scope, Stream } from "effect"
 import { buildClientCapabilities } from "./acp/capabilities"
 import { AcpClient, choosePermission, type AcpClientOptions, type PermissionOutcome } from "./acp/client"
-import { AcpRpcError, AUTH_CHECK_RETRYABLE_CODE, AUTH_REQUIRED_CODE, type AcpMcpServer, type PermissionRequest } from "./acp/types"
+import { AcpRpcError, AUTH_CHECK_RETRYABLE_CODE, AUTH_REQUIRED_CODE, type AcpMcpServer, type NoticeUpdate, type PermissionRequest } from "./acp/types"
 import { AgentModeBridge, type VibeMode } from "./bridges/agent-mode"
 import { registerAuthIntegration, type AuthIntegrationHandle } from "./bridges/auth"
 import { ClientIoBridge } from "./bridges/client-io"
@@ -26,6 +26,14 @@ import type { SessionRecord } from "./sync/decide"
 export const PLUGIN_ID = "@yggdraz/opencode-vibe-acp"
 
 const CATALOG_KEY = "catalog.v2"
+
+/** One-line presentation of an ACP `notice` session update, shown as a synthetic message in the OpenCode session. */
+function formatNotice(notice: NoticeUpdate): string {
+  const severity = notice.severity ?? "info"
+  const title = notice.title?.trim() || "notice"
+  const body = notice.description?.trim()
+  return body ? `[vibe ${severity}] ${title}: ${body}` : `[vibe ${severity}] ${title}`
+}
 
 /**
  * The plugin definition OpenCode's V2 loader accepts: `{ id, effect }` (packages/core/src/plugin/module.ts
@@ -346,10 +354,22 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
       clientCapabilities: buildClientCapabilities({
         elicitation: elicitation !== undefined,
         auth: true,
+        subagents: true,
+        notices: true,
         delegateTools: options.delegateTools,
       }),
       onElicitation: elicitation ? (req, signal) => elicitation.handle(req, signal) : undefined,
       onClientTool: clientIo ? (method, params, signal) => clientIo.handle(method, params, signal) : undefined,
+      onNotice: (acpSessionId, notice) => {
+        debug?.("vibe notice", { sessionId: acpSessionId, notice })
+        const ocId = sessions.opencodeSessionFor(acpSessionId)
+        if (!ocId) return
+        // Notices are live events, not session history: surface without resuming the model
+        // (`resume: false`), same as command feedback replies.
+        Effect.runPromise(
+          Effect.asVoid(ctx.session.synthetic({ sessionID: ocId, text: formatNotice(notice), resume: false } as never)),
+        ).catch(() => {})
+      },
       onUpdate: (acpSessionId) => {
         const ocId = sessions.opencodeSessionFor(acpSessionId)
         if (ocId) retryingBySession.delete(ocId)
