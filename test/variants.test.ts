@@ -56,9 +56,12 @@ describe("catalog: thinking levels are variants of one base model", () => {
   test("the static fallback lists the real base models only, never per-level ids", () => {
     expect(DEFAULT_CATALOG.map((model) => model.id)).toEqual([
       "mistral-large-4-0",
+      "mistral-5-0-flash",
+      "mistral-5-0-nano",
       "mistral-medium-latest",
       "zai-glm-5-3",
       "zai-glm-5-3-flash",
+      "deepseek-v4-1-flash-1017",
     ])
     expect(toModel(DEFAULT_CATALOG[0]!).variants.map((v) => String(v.id))).toEqual(["low", "medium", "high"])
   })
@@ -281,16 +284,21 @@ describe("catalog discovery (no prompts)", () => {
     const catalog = createCatalog([...DEFAULT_CATALOG], async (next) => void saved.push(serializeCatalog(next)))
     const discovered: CatalogModel[] = [
       ...DEFAULT_CATALOG.map((model) =>
-        model.id === "mistral-medium-latest" ? { ...model, thinking: { levels: ["low", "high"], default: "low" } } : model,
+        model.id === "mistral-medium-latest"
+          ? { id: model.id, name: model.name, thinking: { levels: ["low", "high"], default: "low" } }
+          : model,
       ),
       { id: "brand-new-model", name: "Brand New Model" },
     ]
     catalog.update(discovered)
     expect(catalog.current().map((model) => toModel(model).variants.map((v) => String(v.id)))).toEqual([
       ["low", "medium", "high"],
+      ["low", "high", "max"],
+      ["low", "high", "max"],
       ["low", "high"],
       ["low", "high", "max"],
       ["low", "high", "max"],
+      ["off", "low", "high", "max"],
       [],
     ])
     await Bun.sleep(10)

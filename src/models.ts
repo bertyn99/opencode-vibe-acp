@@ -61,15 +61,26 @@ export interface CatalogModel {
   hidden?: boolean
 }
 
-/** What `vibe-acp` 3.1.3 offered when this plugin was written. Replaced by what `session/new` reports. */
+/**
+ * What `vibe-acp` 3.2.7 offered when this table was last refreshed. Replaced by what `session/new` reports as soon as
+ * a probe succeeds; entries marked `stale` stay hidden until a probe lists them again (e.g. an older Vibe that still
+ * serves the model). Defaults follow the probe's convention: the last advertised level.
+ */
 export const DEFAULT_CATALOG: readonly CatalogModel[] = [
   { id: "mistral-large-4-0", name: "Mistral Large 4", thinking: { levels: ["low", "medium", "high"], default: "high" } },
-  { id: "mistral-medium-latest", name: "Mistral Medium 3.5", thinking: { levels: ["off", "high"], default: "high" } },
+  { id: "mistral-5-0-flash", name: "Mistral 5 Flash (Preview)", thinking: { levels: ["low", "high", "max"], default: "max" } },
+  { id: "mistral-5-0-nano", name: "Mistral 5 Nano (Preview)", thinking: { levels: ["low", "high", "max"], default: "max" } },
+  { id: "mistral-medium-latest", name: "Mistral Medium 3.5", thinking: { levels: ["off", "high"], default: "high" }, stale: true },
   { id: "zai-glm-5-3", name: "GLM 5.3 (Mistral Hosted)", thinking: { levels: ["low", "high", "max"], default: "max" } },
   {
     id: "zai-glm-5-3-flash",
     name: "GLM 5.3 Flash (Mistral Hosted)",
     thinking: { levels: ["low", "high", "max"], default: "high" },
+  },
+  {
+    id: "deepseek-v4-1-flash-1017",
+    name: "DeepSeek V4.1 Flash (Mistral Hosted)",
+    thinking: { levels: ["off", "low", "high", "max"], default: "max" },
   },
 ]
 

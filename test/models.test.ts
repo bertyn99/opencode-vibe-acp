@@ -20,19 +20,28 @@ describe("model catalog", () => {
     }
   })
 
-  test("the default catalog is the four real Vibe base models, with their real thinking levels", () => {
+  test("the default catalog is the real Vibe 3.2.7 base models, with their real thinking levels", () => {
     expect(DEFAULT_CATALOG.map((model) => model.id)).toEqual([
       "mistral-large-4-0",
+      "mistral-5-0-flash",
+      "mistral-5-0-nano",
       "mistral-medium-latest",
       "zai-glm-5-3",
       "zai-glm-5-3-flash",
+      "deepseek-v4-1-flash-1017",
     ])
     expect(DEFAULT_CATALOG.map((model) => model.thinking?.levels)).toEqual([
       ["low", "medium", "high"],
+      ["low", "high", "max"],
+      ["low", "high", "max"],
       ["off", "high"],
       ["low", "high", "max"],
       ["low", "high", "max"],
+      ["off", "low", "high", "max"],
     ])
+    // Vibe stopped serving Mistral Medium 3.5; the entry stays for older Vibes until a probe clears the mark.
+    expect(DEFAULT_CATALOG.find((model) => model.id === "mistral-medium-latest")?.stale).toBe(true)
+    expect(DEFAULT_CATALOG.filter((model) => !model.stale).map((model) => model.id)).not.toContain("mistral-medium-latest")
   })
 
   test("context windows are the one window vibe reports until a session states the real one", () => {
