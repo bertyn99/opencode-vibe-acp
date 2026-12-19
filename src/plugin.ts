@@ -3,15 +3,17 @@ import { Plugin } from "@opencode/plugin/effect"
 import { Cause, Effect, Exit, Scope, Stream } from "effect"
 import { buildClientCapabilities } from "./acp/capabilities"
 import { AcpClient, choosePermission, type AcpClientOptions, type PermissionOutcome } from "./acp/client"
-import { AcpRpcError, AUTH_CHECK_RETRYABLE_CODE, AUTH_REQUIRED_CODE, type AcpMcpServer, type NoticeUpdate, type PermissionRequest } from "./acp/types"
+import { AcpRpcError, AUTH_CHECK_RETRYABLE_CODE, AUTH_REQUIRED_CODE, type AcpMcpServer, type NoticeUpdate, type PermissionRequest, type ToolCallUpdate } from "./acp/types"
 import { AgentModeBridge, type VibeMode } from "./bridges/agent-mode"
 import { registerAuthIntegration, type AuthIntegrationHandle } from "./bridges/auth"
 import { ClientIoBridge } from "./bridges/client-io"
 import { registerVibeCommands } from "./bridges/commands"
 import { handleNativeCompaction } from "./bridges/compaction"
 import { ElicitationBridge } from "./bridges/elicitation"
+import { ProcessTracker } from "./bridges/processes"
 import { RewindBridge } from "./bridges/rewind"
 import { createCatalog, discoverOnce, readCatalog, serializeCatalog } from "./catalog"
+import { filterMcpNoise } from "./context-hygiene"
 import { readCatalogueLimits, readHiddenModels } from "./home-catalog"
 import { AGENT_HEADER, KIND_HEADER, PROVIDER_ID as MODEL_PROVIDER, SESSION_HEADER, VibeLanguageModel } from "./model"
 import { DEFAULT_CATALOG, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, toModel, type CatalogModel } from "./models"
@@ -120,6 +122,11 @@ export interface VibeOptions {
   agentModeMap?: Record<string, VibeMode>
   /** Opt-in client-delegated filesystem/terminal execution (trades off Vibe's built-in shell policy). Default: false. */
   delegateTools?: { fs?: boolean; terminal?: boolean }
+  /**
+   * MCP server names to exclude when handing OpenCode's servers to vibe-acp. Use this for servers that
+   * fail to connect or cause issues (e.g. the compaction-state race in vibe-acp's capability push).
+   */
+  skipMcpServers?: string[]
 }
 
 const VALID_MODES = new Set<VibeMode>(["ask", "accept-edits", "smart-approve", "auto-approve"])
@@ -147,6 +154,9 @@ export function readOptions(raw: PluginOptions | undefined): VibeOptions {
   if (options?.delegateTools && typeof options.delegateTools === "object") {
     result.delegateTools = { fs: options.delegateTools.fs === true, terminal: options.delegateTools.terminal === true }
   }
+  if (Array.isArray(options?.skipMcpServers)) {
+    result.skipMcpServers = options.skipMcpServers.filter((name): name is string => typeof name === "string")
+  }
   return result
 }
 
@@ -171,12 +181,17 @@ const pairs = (record: Record<string, string> | undefined) => Object.entries(rec
 /**
  * Serializes OpenCode's MCP servers into ACP wire format for `session/new` / `session/resume` (vibe-acp 3.2+):
  * remote servers become `{ type: "http", name, url, headers: [{name, value}] }`, local stdio servers
- * `{ name, command, args, env: [{name, value}] }`. Disabled servers, OAuth remotes and empty commands are skipped.
+ * `{ name, command, args, env: [{name, value}] }`. Disabled servers, OAuth remotes, empty commands, and
+ * servers named in `skip` are excluded.
  */
-export function toAcpMcpServers(entries: readonly (readonly [string, McpServerLike])[]): AcpMcpServer[] {
+export function toAcpMcpServers(
+  entries: readonly (readonly [string, McpServerLike])[],
+  skip?: ReadonlySet<string>,
+): AcpMcpServer[] {
   const servers: AcpMcpServer[] = []
   for (const [name, config] of entries) {
     if (config.disabled) continue
+    if (skip?.has(name)) continue
     if (config.type === "remote") {
       if (config.oauth) continue
       servers.push({ type: "http", name, url: config.url, headers: pairs(config.headers) })
@@ -262,10 +277,15 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
     // Best-effort: a listing failure never blocks startup. The registration is scope-owned: the loader
     // closes the plugin scope on unload/reload (and on a failed setup), which disposes it.
     const mcpServers: AcpMcpServer[] = []
+    const skipMcp = new Set(options.skipMcpServers ?? [])
     if (ctx.mcp) {
       yield* ctx.mcp
         .transform((editor) => {
-          mcpServers.splice(0, mcpServers.length, ...toAcpMcpServers(editor.list() as unknown as (readonly [string, McpServerLike])[]))
+          mcpServers.splice(
+            0,
+            mcpServers.length,
+            ...toAcpMcpServers(editor.list() as unknown as (readonly [string, McpServerLike])[], skipMcp),
+          )
         })
         .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
     }
@@ -347,6 +367,9 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
     }
 
     const retryingBySession = new Map<string, { category?: string; detail?: string }>()
+    // Declared before `client` so the `onUpdate` closure can reference it; assigned right after both
+    // clients exist (the callback only fires once ACP updates arrive, well after setup completes).
+    let processTracker: ProcessTracker
     const client = createClient({
       command,
       permission: options.permission === "ask" ? "allow" : options.permission,
@@ -370,9 +393,13 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
           Effect.asVoid(ctx.session.synthetic({ sessionID: ocId, text: formatNotice(notice), resume: false } as never)),
         ).catch(() => {})
       },
-      onUpdate: (acpSessionId) => {
+      onUpdate: (acpSessionId, update) => {
         const ocId = sessions.opencodeSessionFor(acpSessionId)
-        if (ocId) retryingBySession.delete(ocId)
+        if (!ocId) return
+        retryingBySession.delete(ocId)
+        if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+          processTracker?.observe(ocId, update as ToolCallUpdate)
+        }
       },
       onNotification: (method, params) => {
         if (method === "_session/retrying") {
@@ -396,6 +423,18 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
       cwd,
       env: { ...process.env, VIBE_HOME: probeHome },
       debug,
+    })
+
+    // Tracks Vibe's background processes (process.start/stop/output tool calls) from ACP updates and
+    // surfaces them as synthetic session messages + /vibe-processes and /vibe-process-kill commands.
+    processTracker = new ProcessTracker({
+      debug,
+      notify: (sessionID, text) => {
+        Effect.runPromise(
+          Effect.asVoid(ctx.session.synthetic({ sessionID, text, resume: false } as never)),
+        ).catch(() => {})
+      },
+      childPid: () => client.childPid,
     })
 
     // Vibe's model catalogue cache (mirrored with the home) states each model's real window and compaction
@@ -539,6 +578,7 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
         clearTimeout(configRefreshTimer)
         elicitation?.dispose()
         clientIo?.dispose()
+        processTracker.dispose()
         sessions.dispose()
         await Promise.allSettled([client.dispose(), probeClient.dispose()])
         if (ownedProbeHome) removeProbeHome(ownedProbeHome, debug)
@@ -615,6 +655,28 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
         ),
       )
 
+    // OpenCode injects MCP connection failures as synthetic assistant text parts (ordinal 0 of an
+    // assistant message: "MCP server 'x' failed to connect: <reason>."). Left in place they ride in
+    // every later prompt, mislead the model into "fixing" the failure, and can become the session
+    // title. Strip exactly those parts from the request context Vibe sees — user messages, tool parts
+    // and genuine replies that merely mention a failure in prose are never touched. Scoped to the vibe
+    // provider; the in-callback guard keeps unscoped invocations (tests, host changes) honest.
+    yield* ctx.session
+      .hook(
+        "context",
+        (event) =>
+          Effect.sync(() => {
+            if (event.model.providerID !== PROVIDER_ID) return
+            event.messages = filterMcpNoise(event.messages)
+          }),
+        { providerID: PROVIDER_ID },
+      )
+      .pipe(
+        Effect.catchCause((cause: Cause.Cause<unknown>) =>
+          Effect.sync(() => debug?.("context hook registration failed", String(cause))),
+        ),
+      )
+
     if (options.nativeCompaction !== false) {
       yield* ctx.session
         .hook(
@@ -678,6 +740,7 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
             client,
             sessions,
             agentMode,
+            processes: processTracker,
             synthetic: (input) => Effect.runPromise(Effect.asVoid(ctx.session.synthetic(input as never))),
             onReload: refreshCatalog,
             onLogout: async () => {

@@ -8,6 +8,7 @@ import {
 } from "../acp/types"
 import type { VibeSessions } from "../sessions"
 import type { AgentModeBridge, VibeMode } from "./agent-mode"
+import type { ProcessTracker, TrackedProcess } from "./processes"
 
 export interface CommandEditorLike {
   add(command: {
@@ -26,6 +27,7 @@ export interface CommandBridgeDeps {
   client: AcpClient
   sessions: VibeSessions
   agentMode?: AgentModeBridge
+  processes?: ProcessTracker
   synthetic: (input: { sessionID: string; text: string; resume?: boolean }) => Promise<void>
   onReload?: () => Promise<void>
   onLogout?: () => Promise<void>
@@ -264,6 +266,56 @@ export function registerVibeCommands(editor: CommandEditorLike, deps: CommandBri
       }
     },
   })
+
+  editor.add({
+    name: "vibe-processes",
+    description: "List Vibe background processes tracked for this session",
+    execute: async (input) => {
+      const tracker = deps.processes
+      if (!tracker) {
+        await reply(input.sessionID, "vibe process tracking is not active")
+        return
+      }
+      const tracked = tracker.list(input.sessionID)
+      if (tracked.length === 0) {
+        await reply(input.sessionID, "no vibe background processes tracked for this session")
+        return
+      }
+      const lines = tracked.map((p, i) => formatProcessRow(p, i + 1))
+      await reply(input.sessionID, `vibe processes (${tracked.length}):\n${lines.join("\n")}`)
+    },
+  })
+
+  editor.add({
+    name: "vibe-process-kill",
+    description: "Kill a Vibe background process (<n|id|command>)",
+    execute: async (input) => {
+      const tracker = deps.processes
+      if (!tracker) {
+        await reply(input.sessionID, "vibe process tracking is not active")
+        return
+      }
+      const selector = promptArgs(input.prompt, "vibe-process-kill")
+      if (!selector) {
+        const tracked = tracker.list(input.sessionID)
+        const usage =
+          tracked.length === 0
+            ? "usage: /vibe-process-kill <n|id|command>"
+            : `usage: /vibe-process-kill <${tracked.map((_, i) => i + 1).join("|")}|id|command>`
+        await reply(input.sessionID, usage)
+        return
+      }
+      const result = await tracker.kill(input.sessionID, selector)
+      await reply(input.sessionID, result)
+    },
+  })
+}
+
+/** One line of `/vibe-processes` output: `  1. running  \`nuxt dev\` (id: process-abc…)`. */
+function formatProcessRow(p: TrackedProcess, index: number): string {
+  const id = p.processId.length > 24 ? `${p.processId.slice(0, 24)}…` : p.processId
+  const status = p.status === "exited" && p.exitCode !== undefined ? `exited(${p.exitCode})` : p.status
+  return `  ${index}. ${status.padEnd(12)} \`${p.command}\` (id: ${id})`
 }
 
 function promptText(prompt: string | { text: string } | undefined): string {

@@ -90,6 +90,10 @@ describe("1.2 MCP servers in ACP wire format", () => {
     expect(toAcpMcpServers(entries)).toEqual(expected)
   })
 
+  test("toAcpMcpServers excludes servers named in the skip set", () => {
+    expect(toAcpMcpServers(entries, new Set(["docs", "zai"]))).toEqual([expected[1]!])
+  })
+
   test("session/new and session/resume both receive the wire format", async () => {
     const env = fakeEnv()
     const store = memoryStore()

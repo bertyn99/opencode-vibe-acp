@@ -111,6 +111,11 @@ export class AcpClient {
     return this.child !== undefined && !this.closed
   }
 
+  /** OS pid of the current vibe-acp child, when running (used for best-effort process tree inspection). */
+  get childPid(): number | undefined {
+    return this.child?.pid
+  }
+
   /** Spawns and initializes the agent if it is not running. Safe to call concurrently. */
   start(): Promise<void> {
     if (this.disposed) return Promise.reject(new Error("vibe ACP client is disposed"))

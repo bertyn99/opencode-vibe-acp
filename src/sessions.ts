@@ -70,6 +70,8 @@ export interface SessionsOptions {
   debug?: (message: string, data?: unknown) => void
   /** Called whenever a conversation is created for a chat session (not for helper requests). */
   onChatSession?: () => void
+  /** Observes every tool call update of a primary turn (e.g. background process tracking). */
+  onToolCall?: (sessionID: string, update: ToolCallUpdate) => void
   /** Catalog entry of a base model; supplies the default thinking level to apply when none is selected. */
   catalog?: (modelId: string) => CatalogModel | undefined
 }
@@ -393,6 +395,7 @@ export class VibeSessions {
           if (call.status === "completed" || call.status === "failed") done.add(call.toolCallId)
           if (!tools.has(call.toolCallId)) tools.set(call.toolCallId, toolIdentity(call))
         }
+        this.options.onToolCall?.(sessionID, call)
       }
       request.onUpdate(update)
     }

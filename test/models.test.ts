@@ -57,6 +57,15 @@ describe("plugin options", () => {
     expect(readOptions(undefined)).toEqual({ permission: "allow", debug: false })
   })
 
+  test("skipMcpServers keeps only string names", () => {
+    expect(readOptions({ skipMcpServers: ["jdc-cms-dev", 42, "linear"] })).toEqual({
+      permission: "allow",
+      debug: false,
+      skipMcpServers: ["jdc-cms-dev", "linear"],
+    })
+    expect(readOptions({ skipMcpServers: "nope" })).toEqual({ permission: "allow", debug: false })
+  })
+
   test("permission, command and debug are read; anything else is ignored", () => {
     expect(readOptions({ permission: "deny" })).toEqual({ permission: "deny", debug: false })
     expect(readOptions({ permission: "whatever", command: "C:\\vibe.exe", debug: "x.log" })).toEqual({ permission: "allow", command: "C:\\vibe.exe", debug: false })
