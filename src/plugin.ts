@@ -301,22 +301,22 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
     let sessions!: VibeSessions
     const onPermission =
       options.permission === "ask"
-        ? async (request: PermissionRequest): Promise<PermissionOutcome> => {
+        ? (request: PermissionRequest): Effect.Effect<PermissionOutcome, unknown> => {
             const opencodeId = sessions.opencodeSessionFor(request.sessionId)
-            if (!opencodeId) return choosePermission(request, "allow")
-            try {
-              await Effect.runPromise(
-                ctx.permission.assert({
-                  sessionID: opencodeId,
-                  action: "vibe requests permission for a tool call",
-                  resources: request.toolCall?.toolCallId ? [request.toolCall.toolCallId] : [],
-                  metadata: { toolCall: request.toolCall ?? null, options: request.options ?? [] },
-                } as never),
+            if (!opencodeId) return Effect.succeed(choosePermission(request, "allow"))
+            return ctx.permission
+              .assert({
+                sessionID: opencodeId,
+                action: "vibe requests permission for a tool call",
+                resources: request.toolCall?.toolCallId ? [request.toolCall.toolCallId] : [],
+                metadata: { toolCall: request.toolCall ?? null, options: request.options ?? [] },
+              } as never)
+              .pipe(
+                Effect.map(() => choosePermission(request, "allow")),
+                // catchCause, not catch: a host that defects (e.g. Effect.promise rejecting) must still
+                // fail closed — the old try/catch around runPromise caught rejections from defects too.
+                Effect.catchCause(() => Effect.succeed(choosePermission(request, "deny"))),
               )
-              return choosePermission(request, "allow")
-            } catch {
-              return choosePermission(request, "deny")
-            }
           }
         : undefined
     const agentMode = new AgentModeBridge({
@@ -330,8 +330,8 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
         ? new ElicitationBridge(
             {
               form: {
-                create: (input) => Effect.runPromise(ctx.session.form.create(input as never)),
-                cancel: (input) => Effect.runPromise(ctx.session.form.cancel(input as never)),
+                create: (input) => ctx.session.form.create(input as never),
+                cancel: (input) => ctx.session.form.cancel(input as never),
               },
             },
             (acpId) => sessions.opencodeSessionFor(acpId),
@@ -351,17 +351,22 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
     let disposed = false
 
     let configRefreshTimer: ReturnType<typeof setTimeout> | undefined
-    const refreshCatalog = async () => {
-      if (disposed) return
-      const models = await probeCatalog(probeClient, cwd, debug)
-      if (!models || disposed) return
-      await catalog.update(withLimit(disambiguateNames(models)), { authoritative: mirrored !== undefined })
-    }
+    const refreshCatalog = (): Effect.Effect<void, unknown> =>
+      Effect.gen(function* () {
+        if (disposed) return
+        const models = yield* probeCatalog(probeClient, cwd, debug)
+        if (!models || disposed) return
+        catalog.update(withLimit(disambiguateNames(models)), { authoritative: mirrored !== undefined })
+      })
     const scheduleCatalogRefresh = () => {
       if (disposed) return
       clearTimeout(configRefreshTimer)
       configRefreshTimer = setTimeout(() => {
-        void refreshCatalog().catch((error) => debug?.("config refresh failed", String(error)))
+        Effect.runFork(
+          refreshCatalog().pipe(
+            Effect.catchCause((cause) => Effect.sync(() => debug?.("config refresh failed", String(Cause.squash(cause))))),
+          ),
+        )
       }, 250)
       configRefreshTimer.unref?.()
     }
@@ -386,12 +391,12 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
       onNotice: (acpSessionId, notice) => {
         debug?.("vibe notice", { sessionId: acpSessionId, notice })
         const ocId = sessions.opencodeSessionFor(acpSessionId)
-        if (!ocId) return
+        if (!ocId) return Effect.void
         // Notices are live events, not session history: surface without resuming the model
         // (`resume: false`), same as command feedback replies.
-        Effect.runPromise(
-          Effect.asVoid(ctx.session.synthetic({ sessionID: ocId, text: formatNotice(notice), resume: false } as never)),
-        ).catch(() => {})
+        return Effect.asVoid(
+          ctx.session.synthetic({ sessionID: ocId, text: formatNotice(notice), resume: false } as never),
+        ).pipe(Effect.catch(() => Effect.void))
       },
       onUpdate: (acpSessionId, update) => {
         const ocId = sessions.opencodeSessionFor(acpSessionId)
@@ -401,18 +406,19 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
           processTracker?.observe(ocId, update as ToolCallUpdate)
         }
       },
-      onNotification: (method, params) => {
-        if (method === "_session/retrying") {
-          const payload = params as { sessionId?: string; category?: string; detail?: string } | undefined
-          if (payload?.sessionId) {
-            const ocId = sessions.opencodeSessionFor(payload.sessionId)
-            if (ocId) retryingBySession.set(ocId, { category: payload.category, detail: payload.detail })
+      onNotification: (method, params) =>
+        Effect.sync(() => {
+          if (method === "_session/retrying") {
+            const payload = params as { sessionId?: string; category?: string; detail?: string } | undefined
+            if (payload?.sessionId) {
+              const ocId = sessions.opencodeSessionFor(payload.sessionId)
+              if (ocId) retryingBySession.set(ocId, { category: payload.category, detail: payload.detail })
+            }
+            debug?.("vibe retrying", params)
+          } else if (method === "_config/changed") {
+            scheduleCatalogRefresh()
           }
-          debug?.("vibe retrying", params)
-        } else if (method === "_config/changed") {
-          scheduleCatalogRefresh()
-        }
-      },
+        }),
       cwd,
       debug,
     })
@@ -430,9 +436,11 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
     processTracker = new ProcessTracker({
       debug,
       notify: (sessionID, text) => {
-        Effect.runPromise(
-          Effect.asVoid(ctx.session.synthetic({ sessionID, text, resume: false } as never)),
-        ).catch(() => {})
+        Effect.runFork(
+          Effect.asVoid(ctx.session.synthetic({ sessionID, text, resume: false } as never)).pipe(
+            Effect.catch(() => Effect.void),
+          ),
+        )
       },
       childPid: () => client.childPid,
     })
@@ -452,21 +460,19 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
     const catalog = createCatalog(
       withLimit(disambiguateNames(readCatalog(yield* ctx.storage.get(CATALOG_KEY)) ?? [...DEFAULT_CATALOG])),
       (next) =>
-        Effect.runPromise(
-          Effect.gen(function* () {
-            yield* ctx.storage.set(CATALOG_KEY, serializeCatalog(next) as never)
-            yield* ctx.provider.reload()
-          }),
-        ),
+        Effect.gen(function* () {
+          yield* ctx.storage.set(CATALOG_KEY, serializeCatalog(next) as never)
+          yield* ctx.provider.reload()
+        }),
       debug,
     )
 
     sessions = new VibeSessions(
       client,
       {
-        get: (key) => Effect.runPromise(ctx.storage.get(key)),
-        set: (key, value: SessionRecord) => Effect.runPromise(ctx.storage.set(key, value as never)),
-        remove: (key) => Effect.runPromise(ctx.storage.remove(key)),
+        get: (key) => ctx.storage.get(key),
+        set: (key, value: SessionRecord) => ctx.storage.set(key, value as never),
+        remove: (key) => ctx.storage.remove(key),
       },
       {
         cwd,
@@ -479,10 +485,11 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
         // names (the free and paid GLM 5.3 Flash are both "GLM 5.3 Flash (Mistral Hosted)") get distinct names so
         // the picker shows which entry is which.
         onChatSession: discoverOnce(
-          async () => {
-            const models = await probeCatalog(probeClient, cwd, debug)
-            return models ? withLimit(disambiguateNames(models)) : models
-          },
+          () =>
+            Effect.gen(function* () {
+              const models = yield* probeCatalog(probeClient, cwd, debug)
+              return models ? withLimit(disambiguateNames(models)) : models
+            }),
           (models) => catalog.update(models, { authoritative: mirrored !== undefined }),
           debug,
         ),
@@ -494,42 +501,49 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
 
     // Forward OpenCode session events to Vibe. The stream is consumed by a fiber forked into the plugin
     // scope, so unload/reload interrupts it automatically — no AbortController like the promise API needed.
-    const handleEvent = async (event: HostEvent) => {
-      if (disposed) return
-      // Forms are settled by ID, and OpenCode stamps form events with the location that owns the
-      // form rather than this plugin instance's directory. Answer before the guard so a reply
-      // still settles the pending `elicitation/create` instead of leaving the ACP turn hanging.
-      if (event.type === "form.replied") {
-        elicitation?.onFormReplied(event.data as { id?: string; answer?: Record<string, unknown> })
-        return
-      }
-      if (event.type === "form.cancelled") {
-        elicitation?.onFormCancelled(event.data as { id?: string })
-        return
-      }
-      if (event.location && event.location.directory !== cwd) return
-      if (event.type === "session.deleted") {
-        // Forward deletions to Vibe (ACP `session/delete`, vibe-acp 3.2.1+), so the Vibe-side
-        // conversation does not linger after the OpenCode session is gone.
-        retryingBySession.delete(event.data.sessionID as string)
-        agentMode.clearSession(event.data.sessionID as string)
-        const acpId = await sessions.forget(event.data.sessionID as string).catch(() => undefined)
-        if (acpId) clientIo?.disposeSession(acpId)
-      } else if (event.type === "session.forked") {
-        await sessions.fork(event.data.sessionID as string, event.data.parentID as string).catch(() => {})
-      } else if (event.type === "session.renamed") {
-        await sessions.rename(event.data.sessionID as string, event.data.title as string).catch(() => {})
-      } else if (event.type === "session.agent.selected") {
-        await agentMode
-          .onAgentSelected(event.data.sessionID as string, event.data.agent as string, (id, m) => sessions.setMode(id, m))
-          .catch(() => {})
-      } else if (event.type === "session.revert.committed") {
-        const data = event.data as { sessionID?: string; to?: string }
-        if (data.sessionID && data.to) {
-          await rewind.onRevertCommitted(data.sessionID, data.to).catch(() => {})
+    const handleEvent = (event: HostEvent): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        if (disposed) return
+        // Forms are settled by ID, and OpenCode stamps form events with the location that owns the
+        // form rather than this plugin instance's directory. Answer before the guard so a reply
+        // still settles the pending `elicitation/create` instead of leaving the ACP turn hanging.
+        if (event.type === "form.replied") {
+          elicitation?.onFormReplied(event.data as { id?: string; answer?: Record<string, unknown> })
+          return
         }
-      }
-    }
+        if (event.type === "form.cancelled") {
+          elicitation?.onFormCancelled(event.data as { id?: string })
+          return
+        }
+        if (event.location && event.location.directory !== cwd) return
+        if (event.type === "session.deleted") {
+          // Forward deletions to Vibe (ACP `session/delete`, vibe-acp 3.2.1+), so the Vibe-side
+          // conversation does not linger after the OpenCode session is gone.
+          retryingBySession.delete(event.data.sessionID as string)
+          agentMode.clearSession(event.data.sessionID as string)
+          const acpId = yield* sessions
+            .forget(event.data.sessionID as string)
+            .pipe(Effect.catch((_: Error) => Effect.succeed(undefined)))
+          if (acpId) clientIo?.disposeSession(acpId)
+        } else if (event.type === "session.forked") {
+          yield* sessions
+            .fork(event.data.sessionID as string, event.data.parentID as string)
+            .pipe(Effect.catch((_: Error) => Effect.void))
+        } else if (event.type === "session.renamed") {
+          yield* sessions
+            .rename(event.data.sessionID as string, event.data.title as string)
+            .pipe(Effect.catch((_: Error) => Effect.void))
+        } else if (event.type === "session.agent.selected") {
+          yield* agentMode
+            .onAgentSelected(event.data.sessionID as string, event.data.agent as string, (id, m) => sessions.setMode(id, m))
+            .pipe(Effect.catch((_: Error) => Effect.void))
+        } else if (event.type === "session.revert.committed") {
+          const data = event.data as { sessionID?: string; to?: string }
+          if (data.sessionID && data.to) {
+            yield* rewind.onRevertCommitted(data.sessionID, data.to).pipe(Effect.catch((_: Error) => Effect.void))
+          }
+        }
+      })
     if (ctx.event) {
       yield* ctx.event
         .subscribe({
@@ -544,9 +558,7 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
           ],
         })
         .pipe(
-          Stream.runForEach((event) =>
-            Effect.promise(() => handleEvent(event as unknown as HostEvent)).pipe(Effect.catch(() => Effect.void)),
-          ),
+          Stream.runForEach((event) => handleEvent(event as unknown as HostEvent)),
           // the stream ends when the plugin scope closes
           Effect.catch(() => Effect.void),
           Effect.forkScoped,
@@ -554,35 +566,47 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
     }
 
     const runtime: Runtime = {
-      run: async (request) => {
-        try {
-          const outcome = await sessions.run(request)
-          void authHandle?.clearStatus()
+      run: (request) =>
+        Effect.gen(function* () {
+          const outcome = yield* sessions.run(request).pipe(
+            Effect.catch((error: Error) => {
+              if (error instanceof AcpRpcError && error.code === AUTH_REQUIRED_CODE && authHandle) {
+                Effect.runFork(authHandle.reportAuthRequired(error.message))
+              }
+              return Effect.fail(error)
+            }),
+          )
+          if (authHandle) Effect.runFork(authHandle.clearStatus())
           return outcome
-        } catch (error) {
-          if (error instanceof AcpRpcError && error.code === AUTH_REQUIRED_CODE) {
-            void authHandle?.reportAuthRequired(error.message)
-          }
-          throw error
-        } finally {
-          if (request.sessionID) retryingBySession.delete(request.sessionID)
-        }
-      },
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (request.sessionID) retryingBySession.delete(request.sessionID)
+            }),
+          ),
+        ),
       model: catalog.find,
       // The context window comes from `usage_update.size`; `toModel` reads it back on the next provider reload.
       learn: (modelId, context) => catalog.learn(modelId, context),
       disposed: () => disposed,
-      dispose: async () => {
-        if (disposed) return
-        disposed = true
-        clearTimeout(configRefreshTimer)
-        elicitation?.dispose()
-        clientIo?.dispose()
-        processTracker.dispose()
-        sessions.dispose()
-        await Promise.allSettled([client.dispose(), probeClient.dispose()])
-        if (ownedProbeHome) removeProbeHome(ownedProbeHome, debug)
-      },
+      dispose: () =>
+        Effect.gen(function* () {
+          if (disposed) return
+          disposed = true
+          clearTimeout(configRefreshTimer)
+          elicitation?.dispose()
+          clientIo?.dispose()
+          processTracker.dispose()
+          sessions.dispose()
+          yield* Effect.all(
+            [
+              client.dispose().pipe(Effect.catchCause(() => Effect.void)),
+              probeClient.dispose().pipe(Effect.catchCause(() => Effect.void)),
+            ],
+            { concurrency: "unbounded" },
+          )
+          if (ownedProbeHome) removeProbeHome(ownedProbeHome, debug)
+        }),
     }
     // From here on this generation owns the project's runtime; the previous one (if any) is retired.
     const key = runtimeKey(PLUGIN_ID, cwd)
@@ -590,7 +614,7 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
     // The loader closes the plugin scope on unload/reload and on a failed setup, which disposes every
     // registration yielded below and runs this finalizer — the effect-plugin replacement for the
     // promise API's returned cleanup function.
-    yield* Effect.addFinalizer(() => Effect.promise(() => release()))
+    yield* Effect.addFinalizer(() => release())
 
     yield* ctx.provider.transform((editor) => {
       editor.add({
@@ -615,7 +639,7 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
           event.sdk = {
             languageModel: (modelID: string) =>
               new VibeLanguageModel(modelID, {
-                run: (request) => resolve(key).run(request),
+                run: (request) => Effect.suspend(() => resolve(key).run(request)),
                 model: (id) => peek(key)?.model(id),
                 learn: (id, context) => peek(key)?.learn(id, context),
               }),
@@ -681,7 +705,7 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
       yield* ctx.session
         .hook(
           "compaction",
-          (event) => Effect.promise(() => handleNativeCompaction(event, sessions, debug)),
+          (event) => handleNativeCompaction(event, sessions, debug).pipe(Effect.orDie),
           { providerID: PROVIDER_ID },
         )
         .pipe(
@@ -733,7 +757,7 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
               editor.add({
                 name: command.name,
                 description: command.description,
-                execute: (input) => Effect.promise(() => command.execute(input as never)),
+                execute: (input) => command.execute(input as never),
               }),
           },
           {
@@ -741,11 +765,9 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
             sessions,
             agentMode,
             processes: processTracker,
-            synthetic: (input) => Effect.runPromise(Effect.asVoid(ctx.session.synthetic(input as never))),
+            synthetic: (input) => Effect.asVoid(ctx.session.synthetic(input as never)),
             onReload: refreshCatalog,
-            onLogout: async () => {
-              await authHandle?.clearStatus()
-            },
+            onLogout: () => (authHandle ? authHandle.clearStatus() : Effect.void),
             retryingFor: (sessionID) => retryingBySession.get(sessionID),
           },
         )

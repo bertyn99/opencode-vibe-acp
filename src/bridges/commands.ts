@@ -1,3 +1,4 @@
+import { Effect } from "effect"
 import type { AcpClient } from "../acp/client"
 import {
   AcpRpcError,
@@ -14,7 +15,7 @@ export interface CommandEditorLike {
   add(command: {
     name: string
     description: string
-    execute: (input: { sessionID: string; prompt?: string | { text: string } }) => Promise<void>
+    execute: (input: { sessionID: string; prompt?: string | { text: string } }) => Effect.Effect<void, unknown>
   }): void
 }
 
@@ -28,9 +29,9 @@ export interface CommandBridgeDeps {
   sessions: VibeSessions
   agentMode?: AgentModeBridge
   processes?: ProcessTracker
-  synthetic: (input: { sessionID: string; text: string; resume?: boolean }) => Promise<void>
-  onReload?: () => Promise<void>
-  onLogout?: () => Promise<void>
+  synthetic: (input: { sessionID: string; text: string; resume?: boolean }) => Effect.Effect<void, unknown>
+  onReload?: () => Effect.Effect<void, unknown>
+  onLogout?: () => Effect.Effect<void, unknown>
   retryingFor?: (sessionID: string) => RetryingState | undefined
 }
 
@@ -44,270 +45,270 @@ export function registerVibeCommands(editor: CommandEditorLike, deps: CommandBri
   editor.add({
     name: "vibe-logout",
     description: "Sign Mistral Vibe out (clears its stored credentials)",
-    execute: async (input) => {
-      const text = await client.logout().then(
-        async () => {
-          await deps.onLogout?.().catch(() => {})
+    execute: (input) =>
+      Effect.gen(function* () {
+        const text = yield* Effect.gen(function* () {
+          yield* client.logout()
+          if (deps.onLogout) yield* deps.onLogout().pipe(Effect.catch((_: unknown) => Effect.void))
           return "signed out of Mistral Vibe"
-        },
-        (error: unknown) => `vibe logout failed: ${formatError(error)}`,
-      )
-      await reply(input.sessionID, text)
-    },
+        }).pipe(Effect.catch((error: Error) => Effect.succeed(`vibe logout failed: ${formatError(error)}`)))
+        yield* reply(input.sessionID, text)
+      }),
   })
 
   editor.add({
     name: "vibe-status",
     description: "Show Mistral Vibe sign-in status via ACP `_auth/status`",
-    execute: async (input) => {
-      const status = await client.request<Record<string, unknown>>("_auth/status", {}).catch((error: unknown) => ({
-        error: formatError(error),
-      }))
-      const sessionId = await sessions.resolveLive(input.sessionID).catch(() => undefined)
-      const identity = sessionId
-        ? await client.request<IdentityReadResult>("_identity/read", { sessionId }).catch(() => undefined)
-        : undefined
-      const retrying = deps.retryingFor?.(input.sessionID)
-      const parts = [JSON.stringify(status)]
-      if (identity?.email || identity?.name) parts.push(`user: ${identity.email ?? identity.name}`)
-      if (retrying) parts.push(`retrying: ${[retrying.category, retrying.detail].filter(Boolean).join(" — ") || "active"}`)
-      await reply(input.sessionID, `vibe status: ${parts.join(" | ")}`)
-    },
+    execute: (input) =>
+      Effect.gen(function* () {
+        const status = yield* client.request<Record<string, unknown>>("_auth/status", {}).pipe(
+          Effect.catch((error: Error) => Effect.succeed({ error: formatError(error) })),
+        )
+        const sessionId = yield* sessions.resolveLive(input.sessionID).pipe(Effect.catch((_: Error) => Effect.succeed(undefined)))
+        let identity: IdentityReadResult | undefined
+        if (sessionId) {
+          identity = yield* client.request<IdentityReadResult>("_identity/read", { sessionId }).pipe(
+            Effect.catch((_: Error) => Effect.succeed(undefined)),
+          )
+        }
+        const retrying = deps.retryingFor?.(input.sessionID)
+        const parts = [JSON.stringify(status)]
+        if (identity?.email || identity?.name) parts.push(`user: ${identity.email ?? identity.name}`)
+        if (retrying) parts.push(`retrying: ${[retrying.category, retrying.detail].filter(Boolean).join(" — ") || "active"}`)
+        yield* reply(input.sessionID, `vibe status: ${parts.join(" | ")}`)
+      }),
   })
 
   editor.add({
     name: "vibe-mode",
     description: "Show or set the Vibe session mode (ask | accept-edits | smart-approve | auto-approve)",
-    execute: async (input) => {
-      const arg = promptArgs(input.prompt, "vibe-mode").toLowerCase()
-      let message: string
-      if (!arg) {
-        const current = sessions.modeOfSession(input.sessionID) ?? deps.agentMode?.initialModeFor(input.sessionID)
-        message = current
-          ? `current vibe mode: ${current} — usage: /vibe-mode <ask|accept-edits|smart-approve|auto-approve>`
-          : "usage: /vibe-mode <ask|accept-edits|smart-approve|auto-approve>"
-      } else {
-        const mode = VALID_MODES.find((candidate): candidate is VibeMode => candidate === arg)
-        if (!mode) {
-          message = `unknown vibe mode "${arg}" — usage: /vibe-mode <ask|accept-edits|smart-approve|auto-approve>`
+    execute: (input) =>
+      Effect.gen(function* () {
+        const arg = promptArgs(input.prompt, "vibe-mode").toLowerCase()
+        let message: string
+        if (!arg) {
+          const current = sessions.modeOfSession(input.sessionID) ?? deps.agentMode?.initialModeFor(input.sessionID)
+          message = current
+            ? `current vibe mode: ${current} — usage: /vibe-mode <ask|accept-edits|smart-approve|auto-approve>`
+            : "usage: /vibe-mode <ask|accept-edits|smart-approve|auto-approve>"
         } else {
-          deps.agentMode?.markManualOverride(input.sessionID, mode)
-          try {
-            const applied = await sessions.setMode(input.sessionID, mode)
-            message = applied
-              ? `vibe mode set to ${applied}`
-              : `vibe mode set to ${mode} (will apply when the conversation starts)`
-          } catch (error) {
-            message = `vibe mode failed: ${formatError(error)}`
+          const mode = VALID_MODES.find((candidate): candidate is VibeMode => candidate === arg)
+          if (!mode) {
+            message = `unknown vibe mode "${arg}" — usage: /vibe-mode <ask|accept-edits|smart-approve|auto-approve>`
+          } else {
+            deps.agentMode?.markManualOverride(input.sessionID, mode)
+            message = yield* sessions.setMode(input.sessionID, mode).pipe(
+              Effect.map((applied) =>
+                applied
+                  ? `vibe mode set to ${applied}`
+                  : `vibe mode set to ${mode} (will apply when the conversation starts)`,
+              ),
+              Effect.catch((error: Error) => Effect.succeed(`vibe mode failed: ${formatError(error)}`)),
+            )
           }
         }
-      }
-      await reply(input.sessionID, message)
-    },
+        yield* reply(input.sessionID, message)
+      }),
   })
 
   editor.add({
     name: "vibe-usage",
     description: "Show Mistral Vibe plan usage and budget reset window",
-    execute: async (input) => {
-      try {
-        const account = await sessions.withSessionId(input.sessionID, (sessionId) =>
-          client.request<AccountReadResult>("_account/read", { sessionId }),
-        )
-        await reply(input.sessionID, formatAccountUsage(account))
-      } catch (error) {
-        await reply(input.sessionID, `vibe usage failed: ${formatError(error)}`)
-      }
-    },
+    execute: (input) =>
+      Effect.gen(function* () {
+        const message = yield* sessions
+          .withSessionId(input.sessionID, (sessionId) => client.request<AccountReadResult>("_account/read", { sessionId }))
+          .pipe(
+            Effect.map((account) => formatAccountUsage(account)),
+            Effect.catch((error: Error) => Effect.succeed(`vibe usage failed: ${formatError(error)}`)),
+          )
+        yield* reply(input.sessionID, message)
+      }),
   })
 
   editor.add({
     name: "vibe-whoami",
     description: "Show signed-in Mistral Vibe identity and plan summary",
-    execute: async (input) => {
-      try {
-        const { identity, account } = await sessions.withSessionId(input.sessionID, async (sessionId) => {
-          const [id, acc] = await Promise.all([
-            client.request<IdentityReadResult>("_identity/read", { sessionId }),
-            client.request<AccountReadResult>("_account/read", { sessionId }).catch(() => undefined),
-          ])
-          return { identity: id, account: acc }
-        })
-        const parts = [
-          identity.email ?? identity.name ?? "unknown user",
-          identity.organization ? `org: ${identity.organization}` : undefined,
-          identity.workspace ? `workspace: ${identity.workspace}` : undefined,
-          account?.plan?.name ? `plan: ${account.plan.name}` : undefined,
-          account?.budget?.usage_percentage !== undefined ? `usage: ${account.budget.usage_percentage}%` : undefined,
-        ].filter(Boolean)
-        await reply(input.sessionID, `vibe whoami: ${parts.join(" | ")}`)
-      } catch (error) {
-        await reply(input.sessionID, `vibe whoami failed: ${formatError(error)}`)
-      }
-    },
+    execute: (input) =>
+      Effect.gen(function* () {
+        const message = yield* sessions
+          .withSessionId(input.sessionID, (sessionId) =>
+            Effect.all(
+              [
+                client.request<IdentityReadResult>("_identity/read", { sessionId }),
+                client.request<AccountReadResult>("_account/read", { sessionId }).pipe(
+                  Effect.catch((_: Error) => Effect.succeed(undefined)),
+                ),
+              ],
+              { concurrency: "unbounded" },
+            ).pipe(
+              Effect.map(([id, acc]) => {
+                const parts = [
+                  id.email ?? id.name ?? "unknown user",
+                  id.organization ? `org: ${id.organization}` : undefined,
+                  id.workspace ? `workspace: ${id.workspace}` : undefined,
+                  acc?.plan?.name ? `plan: ${acc.plan.name}` : undefined,
+                  acc?.budget?.usage_percentage !== undefined ? `usage: ${acc.budget.usage_percentage}%` : undefined,
+                ].filter(Boolean)
+                return `vibe whoami: ${parts.join(" | ")}`
+              }),
+            ),
+          )
+          .pipe(Effect.catch((error: Error) => Effect.succeed(`vibe whoami failed: ${formatError(error)}`)))
+        yield* reply(input.sessionID, message)
+      }),
   })
 
   editor.add({
     name: "vibe-reload",
     description: "Reload Mistral Vibe configuration, instructions, skills, and model catalog",
-    execute: async (input) => {
-      try {
-        const res = await sessions.promptOnSession(input.sessionID, "/reload")
-        await deps.onReload?.()
-        await reply(input.sessionID, res?.text.trim() || "Reloaded Mistral Vibe configuration and model catalog.")
-      } catch (error) {
-        await reply(input.sessionID, `vibe reload failed: ${formatError(error)}`)
-      }
-    },
+    execute: (input) =>
+      Effect.gen(function* () {
+        const message = yield* Effect.gen(function* () {
+          const res = yield* sessions.promptOnSession(input.sessionID, "/reload")
+          if (deps.onReload) yield* deps.onReload()
+          return res?.text.trim() || "Reloaded Mistral Vibe configuration and model catalog."
+        }).pipe(Effect.catch((error: unknown) => Effect.succeed(`vibe reload failed: ${formatError(error)}`)))
+        yield* reply(input.sessionID, message)
+      }),
   })
 
   editor.add({
     name: "vibe-trust",
     description: "Show or set workspace trust status in Mistral Vibe ([trust|untrust])",
-    execute: async (input) => {
-      const arg = promptArgs(input.prompt, "vibe-trust").toLowerCase()
-      try {
-        if (arg === "trust" || arg === "untrust" || arg === "trusted" || arg === "untrusted") {
-          const decision = arg.startsWith("trust") ? "trusted" : "untrusted"
-          const sessionId = await sessions.resolveLive(input.sessionID)
-          if (!sessionId) {
-            await reply(input.sessionID, "no vibe conversation for this session yet")
-            return
+    execute: (input) =>
+      Effect.gen(function* () {
+        const arg = promptArgs(input.prompt, "vibe-trust").toLowerCase()
+        const message = yield* Effect.gen(function* () {
+          if (arg === "trust" || arg === "untrust" || arg === "trusted" || arg === "untrusted") {
+            const decision = arg.startsWith("trust") ? "trusted" : "untrusted"
+            const sessionId = yield* sessions.resolveLive(input.sessionID)
+            if (!sessionId) return "no vibe conversation for this session yet"
+            const result = yield* client.request<TrustStatusResult>("_trust/decision", { sessionId, decision })
+            return `vibe trust: ${result.status ?? decision} (${result.cwd ?? ""})`
           }
-          const result = await client.request<TrustStatusResult>("_trust/decision", { sessionId, decision })
-          await reply(input.sessionID, `vibe trust: ${result.status ?? decision} (${result.cwd ?? ""})`)
-        } else {
-          const result = await sessions.withSessionId(input.sessionID, (sessionId) =>
+          const result = yield* sessions.withSessionId(input.sessionID, (sessionId) =>
             client.request<TrustStatusResult>("_trust/status", { sessionId }),
           )
-          await reply(input.sessionID, `vibe trust: ${result.status ?? "unknown"} (${result.cwd ?? ""})`)
-        }
-      } catch (error) {
-        await reply(input.sessionID, `vibe trust failed: ${formatError(error)}`)
-      }
-    },
+          return `vibe trust: ${result.status ?? "unknown"} (${result.cwd ?? ""})`
+        }).pipe(Effect.catch((error: Error) => Effect.succeed(`vibe trust failed: ${formatError(error)}`)))
+        yield* reply(input.sessionID, message)
+      }),
   })
 
   editor.add({
     name: "vibe-mcp",
     description: "Run Vibe's `/mcp` command on the current session (e.g. `/vibe-mcp status`)",
-    execute: async (input) => {
-      const arg = promptArgs(input.prompt, "vibe-mcp")
-      try {
-        const res = await sessions.promptOnSession(input.sessionID, arg ? `/mcp ${arg}` : "/mcp")
-        if (!res) {
-          await reply(input.sessionID, "no vibe conversation for this session yet")
-          return
-        }
-        await reply(input.sessionID, res.text.trim() || "vibe mcp command completed")
-      } catch (error) {
-        await reply(input.sessionID, `vibe mcp failed: ${formatError(error)}`)
-      }
-    },
+    execute: (input) =>
+      Effect.gen(function* () {
+        const arg = promptArgs(input.prompt, "vibe-mcp")
+        const message = yield* Effect.gen(function* () {
+          const res = yield* sessions.promptOnSession(input.sessionID, arg ? `/mcp ${arg}` : "/mcp")
+          if (!res) return "no vibe conversation for this session yet"
+          return res.text.trim() || "vibe mcp command completed"
+        }).pipe(Effect.catch((error: Error) => Effect.succeed(`vibe mcp failed: ${formatError(error)}`)))
+        yield* reply(input.sessionID, message)
+      }),
   })
 
   editor.add({
     name: "vibe-loops",
     description: "Manage Vibe scheduled prompt loops ([list|create <prompt>|delete <id>|clear])",
-    execute: async (input) => {
-      const arg = promptArgs(input.prompt, "vibe-loops")
-      const [sub = "list", ...rest] = arg.split(/\s+/).filter(Boolean)
-      try {
-        const sessionId = await sessions.resolveLive(input.sessionID)
-        if (!sessionId) {
-          await reply(input.sessionID, "no vibe conversation for this session yet")
-          return
-        }
-        if (sub === "clear") {
-          await client.request("_loops/clear", { sessionId })
-          await reply(input.sessionID, "cleared all vibe loops for this session")
-        } else if (sub === "delete" && rest[0]) {
-          await client.request("_loops/delete", { sessionId, loopId: rest[0] })
-          await reply(input.sessionID, `deleted vibe loop ${rest[0]}`)
-        } else if (sub === "create" && rest.length > 0) {
-          const created = await client.request<{ id?: string }>("_loops/create", {
-            sessionId,
-            prompt: rest.join(" "),
-          })
-          await reply(input.sessionID, `created vibe loop ${created?.id ?? ""}`.trim())
-        } else {
-          const listed = await client.request<{ loops?: unknown[] }>("_loops/list", { sessionId })
+    execute: (input) =>
+      Effect.gen(function* () {
+        const arg = promptArgs(input.prompt, "vibe-loops")
+        const [sub = "list", ...rest] = arg.split(/\s+/).filter(Boolean)
+        const message = yield* Effect.gen(function* () {
+          const sessionId = yield* sessions.resolveLive(input.sessionID)
+          if (!sessionId) return "no vibe conversation for this session yet"
+          if (sub === "clear") {
+            yield* client.request("_loops/clear", { sessionId })
+            return "cleared all vibe loops for this session"
+          }
+          if (sub === "delete" && rest[0]) {
+            yield* client.request("_loops/delete", { sessionId, loopId: rest[0] })
+            return `deleted vibe loop ${rest[0]}`
+          }
+          if (sub === "create" && rest.length > 0) {
+            const created = yield* client.request<{ id?: string }>("_loops/create", {
+              sessionId,
+              prompt: rest.join(" "),
+            })
+            return `created vibe loop ${created?.id ?? ""}`.trim()
+          }
+          const listed = yield* client.request<{ loops?: unknown[] }>("_loops/list", { sessionId })
           const count = listed?.loops?.length ?? 0
-          await reply(
-            input.sessionID,
-            count === 0 ? "no active vibe loops" : `vibe loops (${count}): ${JSON.stringify(listed.loops)}`,
-          )
-        }
-      } catch (error) {
-        await reply(input.sessionID, `vibe loops failed: ${formatError(error)}`)
-      }
-    },
+          return count === 0 ? "no active vibe loops" : `vibe loops (${count}): ${JSON.stringify(listed.loops)}`
+        }).pipe(Effect.catch((error: Error) => Effect.succeed(`vibe loops failed: ${formatError(error)}`)))
+        yield* reply(input.sessionID, message)
+      }),
   })
 
   editor.add({
     name: "vibe-loglevel",
     description: "Inspect or set Vibe ACP log level ([debug|info|warning|error])",
-    execute: async (input) => {
-      const arg = promptArgs(input.prompt, "vibe-loglevel")
-      try {
-        if (arg) {
-          const sessionId = await sessions.resolveLive(input.sessionID)
-          const res = await client.request<LogLevelResult>("_logLevel/write", {
-            ...(sessionId ? { sessionId } : {}),
-            level: arg,
-          })
-          await reply(input.sessionID, `vibe log level: ${res.level ?? arg}`)
-        } else {
-          const res = await client.request<LogLevelResult>("_logLevel/read", {})
-          await reply(input.sessionID, `vibe log level: ${res.level ?? "unknown"}`)
-        }
-      } catch (error) {
-        await reply(input.sessionID, `vibe loglevel failed: ${formatError(error)}`)
-      }
-    },
+    execute: (input) =>
+      Effect.gen(function* () {
+        const arg = promptArgs(input.prompt, "vibe-loglevel")
+        const message = yield* Effect.gen(function* () {
+          if (arg) {
+            const sessionId = yield* sessions.resolveLive(input.sessionID)
+            const res = yield* client.request<LogLevelResult>("_logLevel/write", {
+              ...(sessionId ? { sessionId } : {}),
+              level: arg,
+            })
+            return `vibe log level: ${res.level ?? arg}`
+          }
+          const res = yield* client.request<LogLevelResult>("_logLevel/read", {})
+          return `vibe log level: ${res.level ?? "unknown"}`
+        }).pipe(Effect.catch((error: Error) => Effect.succeed(`vibe loglevel failed: ${formatError(error)}`)))
+        yield* reply(input.sessionID, message)
+      }),
   })
 
   editor.add({
     name: "vibe-processes",
     description: "List Vibe background processes tracked for this session",
-    execute: async (input) => {
-      const tracker = deps.processes
-      if (!tracker) {
-        await reply(input.sessionID, "vibe process tracking is not active")
-        return
-      }
-      const tracked = tracker.list(input.sessionID)
-      if (tracked.length === 0) {
-        await reply(input.sessionID, "no vibe background processes tracked for this session")
-        return
-      }
-      const lines = tracked.map((p, i) => formatProcessRow(p, i + 1))
-      await reply(input.sessionID, `vibe processes (${tracked.length}):\n${lines.join("\n")}`)
-    },
+    execute: (input) =>
+      Effect.gen(function* () {
+        const tracker = deps.processes
+        if (!tracker) {
+          yield* reply(input.sessionID, "vibe process tracking is not active")
+          return
+        }
+        const tracked = tracker.list(input.sessionID)
+        if (tracked.length === 0) {
+          yield* reply(input.sessionID, "no vibe background processes tracked for this session")
+          return
+        }
+        const lines = tracked.map((p, i) => formatProcessRow(p, i + 1))
+        yield* reply(input.sessionID, `vibe processes (${tracked.length}):\n${lines.join("\n")}`)
+      }),
   })
 
   editor.add({
     name: "vibe-process-kill",
     description: "Kill a Vibe background process (<n|id|command>)",
-    execute: async (input) => {
-      const tracker = deps.processes
-      if (!tracker) {
-        await reply(input.sessionID, "vibe process tracking is not active")
-        return
-      }
-      const selector = promptArgs(input.prompt, "vibe-process-kill")
-      if (!selector) {
-        const tracked = tracker.list(input.sessionID)
-        const usage =
-          tracked.length === 0
-            ? "usage: /vibe-process-kill <n|id|command>"
-            : `usage: /vibe-process-kill <${tracked.map((_, i) => i + 1).join("|")}|id|command>`
-        await reply(input.sessionID, usage)
-        return
-      }
-      const result = await tracker.kill(input.sessionID, selector)
-      await reply(input.sessionID, result)
-    },
+    execute: (input) =>
+      Effect.gen(function* () {
+        const tracker = deps.processes
+        if (!tracker) {
+          yield* reply(input.sessionID, "vibe process tracking is not active")
+          return
+        }
+        const selector = promptArgs(input.prompt, "vibe-process-kill")
+        if (!selector) {
+          const tracked = tracker.list(input.sessionID)
+          const usage =
+            tracked.length === 0
+              ? "usage: /vibe-process-kill <n|id|command>"
+              : `usage: /vibe-process-kill <${tracked.map((_, i) => i + 1).join("|")}|id|command>`
+          yield* reply(input.sessionID, usage)
+          return
+        }
+        const result = yield* tracker.kill(input.sessionID, selector)
+        yield* reply(input.sessionID, result)
+      }),
   })
 }
 

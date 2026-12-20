@@ -17,7 +17,7 @@ import {
 } from "../src/acp/types"
 import { friendlyError } from "../src/model"
 import { VibeRetryableError } from "../src/sessions"
-import { assistant, fakeClient, fakeEnv, harness, memoryStore, methods, run, setControl, user } from "./helpers"
+import { assistant, fakeClient, fakeEnv, harness, memoryStore, methods, run, runEffect, setControl, user } from "./helpers"
 
 const open: { close(): Promise<void> }[] = []
 afterEach(async () => {
@@ -84,7 +84,7 @@ describe("server-side ACP lifecycle", () => {
     const one = await run(first.model(), [user("hello")])
     const acpId = methods(env, "session/prompt")[0]!.params.sessionId as string
     expect(acpId).toBeTruthy()
-    await first.client.deleteSession(acpId)
+    await runEffect(first.client.deleteSession(acpId))
     expect(methods(env, "session/delete")).toHaveLength(1)
     await first.close()
 
@@ -103,14 +103,14 @@ describe("server-side ACP lifecycle", () => {
         throw new Error("tap exploded")
       },
     })
-    open.push({ close: () => client.dispose() })
-    await client.start()
-    const { sessionId } = await client.request<{ sessionId: string }>("session/new", { cwd: env.cwd, mcpServers: [] })
+    open.push({ close: () => runEffect(client.dispose()) })
+    await runEffect(client.start())
+    const { sessionId } = await runEffect(client.request<{ sessionId: string }>("session/new", { cwd: env.cwd, mcpServers: [] }))
     const chunks: string[] = []
     const unlisten = client.listen(sessionId, (u) => {
       if (u.sessionUpdate === "agent_message_chunk" && (u as any).content?.text) chunks.push((u as any).content.text)
     })
-    await client.prompt(sessionId, [{ type: "text", text: "hello" }], () => {})
+    await runEffect(client.prompt(sessionId, [{ type: "text", text: "hello" }], () => {}))
     unlisten()
     expect(chunks.join("")).toBe("ok-1")
   })

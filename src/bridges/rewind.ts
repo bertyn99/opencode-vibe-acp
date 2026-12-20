@@ -1,3 +1,4 @@
+import { Cause, Effect } from "effect"
 import type { AcpClient } from "../acp/client"
 import type { VibeSessions } from "../sessions"
 
@@ -13,37 +14,43 @@ export class RewindBridge {
     private readonly debug?: (message: string, data?: unknown) => void,
   ) {}
 
-  async onRevertCommitted(sessionID: string, toMessageID: string): Promise<void> {
-    const record = await this.sessions.recordOf(sessionID)
-    if (!record?.turns?.length) return
-    const turn = record.turns.find((t) => t.opencodeMessageId === toMessageID)
-    if (!turn) return
+  onRevertCommitted(sessionID: string, toMessageID: string): Effect.Effect<void, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const record = yield* this.sessions.recordOf(sessionID)
+      if (!record?.turns?.length) return
+      const turn = record.turns.find((t) => t.opencodeMessageId === toMessageID)
+      if (!turn) return
 
-    const acpSessionId = await this.sessions.resolveLive(sessionID).catch(() => undefined)
-    if (!acpSessionId) return
+      const acpSessionId = yield* this.sessions.resolveLive(sessionID).pipe(Effect.catch((_: Error) => Effect.succeed(undefined)))
+      if (!acpSessionId) return
 
-    let vibeEntryId = turn.vibeEntryId
-    if (!vibeEntryId) {
-      const entryIds = await this.sessions.loadEntryIds(sessionID).catch(() => [])
-      const userIndex = Math.floor(turn.groupIndex / 2)
-      vibeEntryId = entryIds[userIndex]
-    }
-    if (!vibeEntryId) return
+      let vibeEntryId = turn.vibeEntryId
+      if (!vibeEntryId) {
+        const entryIds = yield* this.sessions.loadEntryIds(sessionID).pipe(Effect.catch((_: Error) => Effect.succeed<string[]>([])))
+        const userIndex = Math.floor(turn.groupIndex / 2)
+        vibeEntryId = entryIds[userIndex]
+      }
+      if (!vibeEntryId) return
 
-    try {
-      await this.client.request("_rewind/to", {
-        sessionId: acpSessionId,
-        messageId: vibeEntryId,
-        restoreFiles: false,
-      })
-      await this.sessions.updateRecord(sessionID, (current) => ({
-        ...current,
-        compactedSummary: undefined,
-        history: current.history.slice(0, turn.groupIndex),
-        turns: current.turns?.filter((t) => t.groupIndex < turn.groupIndex),
-      }))
-    } catch (error) {
-      this.debug?.("native rewind failed, will fall back to replay on next turn", String(error))
-    }
+      yield* Effect.gen({ self: this }, function* () {
+        yield* this.client.request("_rewind/to", {
+          sessionId: acpSessionId,
+          messageId: vibeEntryId,
+          restoreFiles: false,
+        })
+        yield* this.sessions.updateRecord(sessionID, (current) => ({
+          ...current,
+          compactedSummary: undefined,
+          history: current.history.slice(0, turn.groupIndex),
+          turns: current.turns?.filter((t) => t.groupIndex < turn.groupIndex),
+        }))
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() =>
+            this.debug?.("native rewind failed, will fall back to replay on next turn", String(Cause.squash(cause))),
+          ),
+        ),
+      )
+    })
   }
 }

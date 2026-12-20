@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "vitest"
+import { Effect } from "effect"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { retryDecision, toAcpMcpServers, type McpServerLike } from "../src/plugin"
 import { AcpRpcError, type AcpMcpServer } from "../src/acp/types"
@@ -19,6 +20,7 @@ import {
   primaryHeaders,
   received,
   run,
+  runEffect,
   setControl,
   user,
 } from "./helpers"
@@ -172,8 +174,8 @@ describe("2.2 fast model discovery via _meta.thinking_levels", () => {
     const env = fakeEnv()
     setControl(env, { metaThinkingLevels: true })
     const client = fakeClient(env)
-    const catalog = await probeCatalog(client, env.cwd)
-    await client.dispose()
+    const catalog = await runEffect(probeCatalog(client, env.cwd))
+    await runEffect(client.dispose())
     expect(methods(env, "session/set_config_option")).toEqual([])
     // active model takes its default from the thinking option's currentValue; others use the last level
     expect(catalog?.map((m) => [m.id, m.thinking?.levels, m.thinking?.default])).toEqual([
@@ -188,8 +190,8 @@ describe("2.2 fast model discovery via _meta.thinking_levels", () => {
     const env = fakeEnv()
     setControl(env, { thoughtLevelCategory: true })
     const client = fakeClient(env)
-    const catalog = await probeCatalog(client, env.cwd)
-    await client.dispose()
+    const catalog = await runEffect(probeCatalog(client, env.cwd))
+    await runEffect(client.dispose())
     expect(methods(env, "session/set_config_option").length).toBe(4)
     expect(catalog?.find((m) => m.id === "mistral-medium-latest")?.thinking).toEqual({ levels: ["off", "high"], default: "high" })
   })
@@ -219,7 +221,7 @@ describe("3.x OpenCode integration", () => {
     const store = memoryStore()
     const { model, sessions } = setup(env, store)
     const one = await run(model(), [user("script:echo")])
-    await sessions.fork("ses_2", "ses_1")
+    await runEffect(sessions.fork("ses_2", "ses_1"))
     expect(methods(env, "session/fork")).toHaveLength(1)
     expect(store.data.has("session:ses_2")).toBe(true)
     const prompt: LanguageModelV3Prompt = [user("script:echo"), assistant(one.text), user("again")]
@@ -232,7 +234,7 @@ describe("3.x OpenCode integration", () => {
   test("3.3 rename forwards the title via _session/set_title", async () => {
     const { env, model, sessions } = setup()
     await run(model(), [user("script:echo")])
-    await sessions.rename("ses_1", "My chat")
+    await runEffect(sessions.rename("ses_1", "My chat"))
     const titles = methods(env, "_session/set_title")
     expect(titles).toHaveLength(1)
     expect(titles[0].params.title).toBe("My chat")
@@ -240,8 +242,8 @@ describe("3.x OpenCode integration", () => {
 
   test("3.1 onPermission decides permission requests (ask-mode plumbing)", async () => {
     const env = fakeEnv()
-    const client = fakeClient(env, { onPermission: async (req) => choosePermission(req, "deny") })
-    open.push({ close: () => client.dispose() })
+    const client = fakeClient(env, { onPermission: (req) => Effect.succeed(choosePermission(req, "deny")) })
+    open.push({ close: () => runEffect(client.dispose()) })
     const sessions = new VibeSessions(client, memoryStore(), {
       cwd: env.cwd,
       idleMs: 0,

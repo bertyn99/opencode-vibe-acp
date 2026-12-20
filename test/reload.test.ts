@@ -8,7 +8,7 @@ import { Effect } from "effect"
 import { createPlugin, runEffectPlugin } from "../src/plugin"
 import { install, peek, resolve, runtimeKey, type Runtime } from "../src/runtime"
 import { VibeRetryableError } from "../src/sessions"
-import { assistant, fakeClient, fakeEnv, methods, primaryHeaders, received, run, user, type FakeEnv } from "./helpers"
+import { assistant, fakeClient, fakeEnv, methods, primaryHeaders, received, run, runEffect, user, type FakeEnv } from "./helpers"
 import { createHost, type FakeOpenCode } from "./support/fake-opencode"
 
 type Ctx = Parameters<Plugin.Plugin["effect"]>[0]
@@ -162,16 +162,15 @@ describe("runtime registry", () => {
     let disposed = false
     const runtime = {
       disposals: 0,
-      run: async () => {
-        throw new Error("not used")
-      },
+      run: () => Effect.fail(new Error("not used")),
       model: () => undefined,
       learn: () => {},
       disposed: () => disposed,
-      dispose: async () => {
-        disposed = true
-        runtime.disposals++
-      },
+      dispose: () =>
+        Effect.sync(() => {
+          disposed = true
+          runtime.disposals++
+        }),
     }
     return runtime
   }
@@ -185,9 +184,9 @@ describe("runtime registry", () => {
     await sleep(10)
     expect(one.disposals).toBe(1)
     expect(resolve(key)).toBe(two)
-    await releaseOne()
+    await runEffect(releaseOne())
     expect(resolve(key)).toBe(two)
-    await releaseTwo()
+    await runEffect(releaseTwo())
     expect(peek(key)).toBeUndefined()
   })
 
@@ -197,7 +196,7 @@ describe("runtime registry", () => {
     expect(() => resolve(key)).toThrow(/not active/)
     const gone = fake()
     install(key, gone)
-    await gone.dispose()
+    await runEffect(gone.dispose())
     expect(() => resolve(key)).toThrow(/reloading/)
     expect(peek(key)).toBeUndefined()
   })

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ClientIoBridge } from "../src/bridges/client-io"
 import { createHost } from "./support/fake-opencode"
-import { primaryHeaders, user } from "./helpers"
+import { primaryHeaders, runEffect, user } from "./helpers"
 
 describe("client-delegated tools (opt-in delegateTools)", () => {
   const hosts: ReturnType<typeof createHost>[] = []
@@ -56,16 +56,16 @@ describe("client-delegated tools (opt-in delegateTools)", () => {
 
   it("truncates terminal output at outputByteLimit and kills processes on dispose", async () => {
     const bridge = new ClientIoBridge({ fs: false, terminal: true, defaultCwd: process.cwd() })
-    const created = (await bridge.handle(
+    const created = (await runEffect(bridge.handle(
       "terminal/create",
       { sessionId: "s1", command: process.execPath, args: ["-e", "process.stdout.write('abcdefghij')"], outputByteLimit: 4 },
       new AbortController().signal,
-    )) as { terminalId: string }
+    ))) as { terminalId: string }
 
-    const wait = (await bridge.handle("terminal/wait_for_exit", { sessionId: "s1", terminalId: created.terminalId }, new AbortController().signal)) as { exitCode: number }
+    const wait = (await runEffect(bridge.handle("terminal/wait_for_exit", { sessionId: "s1", terminalId: created.terminalId }, new AbortController().signal))) as { exitCode: number }
     expect(wait.exitCode).toBe(0)
 
-    const out = (await bridge.handle("terminal/output", { sessionId: "s1", terminalId: created.terminalId }, new AbortController().signal)) as {
+    const out = (await runEffect(bridge.handle("terminal/output", { sessionId: "s1", terminalId: created.terminalId }, new AbortController().signal))) as {
       output: string
       truncated: boolean
       exitStatus?: { exitCode: number | null; signal: string | null }
@@ -79,16 +79,16 @@ describe("client-delegated tools (opt-in delegateTools)", () => {
 
   it("rejects terminal/wait_for_exit immediately when signal is already aborted", async () => {
     const bridge = new ClientIoBridge({ fs: false, terminal: true, defaultCwd: process.cwd() })
-    const created = (await bridge.handle(
+    const created = (await runEffect(bridge.handle(
       "terminal/create",
       { sessionId: "s1", command: process.execPath, args: ["-e", "setTimeout(() => {}, 5000)"] },
       new AbortController().signal,
-    )) as { terminalId: string }
+    ))) as { terminalId: string }
 
     const ac = new AbortController()
     ac.abort()
     await expect(
-      bridge.handle("terminal/wait_for_exit", { sessionId: "s1", terminalId: created.terminalId }, ac.signal),
+      runEffect(bridge.handle("terminal/wait_for_exit", { sessionId: "s1", terminalId: created.terminalId }, ac.signal)),
     ).rejects.toThrow("Terminal wait aborted")
 
     bridge.dispose()

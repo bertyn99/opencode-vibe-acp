@@ -1,3 +1,4 @@
+import { Effect } from "effect"
 import { AcpRpcError } from "../acp/types"
 
 export type VibeMode = "ask" | "accept-edits" | "smart-approve" | "auto-approve"
@@ -51,29 +52,31 @@ export class AgentModeBridge {
     this.manualOverrides.delete(sessionID)
   }
 
-  async onAgentSelected(
+  onAgentSelected(
     sessionID: string,
     agent: string,
-    setMode: (sessionID: string, mode: string) => Promise<string | undefined>,
-  ): Promise<void> {
-    if (this.options.enabled === false) return
+    setMode: (sessionID: string, mode: string) => Effect.Effect<string | undefined, Error>,
+  ): Effect.Effect<void, Error> {
+    if (this.options.enabled === false) return Effect.void
     const target = this.resolveTargetMode(agent)
-    if (!target) return
+    if (!target) return Effect.void
     this.manualOverrides.delete(sessionID)
-    try {
-      const applied = await setMode(sessionID, target)
+    return Effect.gen({ self: this }, function* () {
+      const applied = yield* setMode(sessionID, target)
       if (!applied) {
         this.pending.set(sessionID, target)
       } else {
         this.pending.delete(sessionID)
       }
-    } catch (error) {
-      // Org policy may restrict e.g. auto-approve; degrade cleanly without breaking the session.
-      if (error instanceof AcpRpcError) {
-        this.options.debug?.("agent mode switch rejected", { sessionID, agent, target, error: error.message })
-        return
-      }
-      throw error
-    }
+    }).pipe(
+      Effect.catch((error: Error) => {
+        // Org policy may restrict e.g. auto-approve; degrade cleanly without breaking the session.
+        if (error instanceof AcpRpcError) {
+          this.options.debug?.("agent mode switch rejected", { sessionID, agent, target, error: error.message })
+          return Effect.void
+        }
+        return Effect.fail(error)
+      }),
+    )
   }
 }

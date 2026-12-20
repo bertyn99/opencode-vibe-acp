@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "vitest"
 import { AcpClient, choosePermission } from "../src/acp/client"
 import { AcpRpcError, type SessionUpdate } from "../src/acp/types"
-import { fakeClient, fakeEnv, methods, received } from "./helpers"
+import { fakeClient, fakeEnv, methods, received, runEffect } from "./helpers"
 
 const clients: AcpClient[] = []
 afterEach(async () => {
-  await Promise.all(clients.splice(0).map((client) => client.dispose()))
+  await Promise.all(clients.splice(0).map((client) => runEffect(client.dispose())))
 })
 const make = (...args: Parameters<typeof fakeClient>) => {
   const client = fakeClient(...args)
@@ -14,9 +14,11 @@ const make = (...args: Parameters<typeof fakeClient>) => {
 }
 
 async function promptText(client: AcpClient, text: string, signal?: AbortSignal) {
-  const { sessionId } = await client.request<{ sessionId: string }>("session/new", { cwd: "C:\\work", mcpServers: [] })
+  const { sessionId } = await runEffect(
+    client.request<{ sessionId: string }>("session/new", { cwd: "C:\\work", mcpServers: [] }),
+  )
   const updates: SessionUpdate[] = []
-  const result = await client.prompt(sessionId, [{ type: "text", text }], (update) => updates.push(update), signal)
+  const result = await runEffect(client.prompt(sessionId, [{ type: "text", text }], (update) => updates.push(update), signal))
   const reply = updates.flatMap((update) => (update.sessionUpdate === "agent_message_chunk" ? [(update as any).content.text] : [])).join("")
   return { sessionId, result, reply, updates }
 }
@@ -114,15 +116,15 @@ describe("AcpClient", () => {
   test("a missing executable gives an actionable error", async () => {
     const client = new AcpClient({ command: "definitely-not-vibe-xyz", backoffMs: 1 })
     clients.push(client)
-    await expect(client.start()).rejects.toThrow(/vibe executable not found/)
+    await expect(runEffect(client.start())).rejects.toThrow(/vibe executable not found/)
   })
 
   test("dispose closes stdin so the child exits, and the client refuses further work", async () => {
     const client = make(fakeEnv())
-    await client.start()
-    await client.dispose()
+    await runEffect(client.start())
+    await runEffect(client.dispose())
     expect(client.running).toBe(false)
-    await expect(client.start()).rejects.toThrow(/disposed/)
+    await expect(runEffect(client.start())).rejects.toThrow(/disposed/)
   })
 
   test("nothing but the client's own messages is written to the fake agent's log for unknown replies", async () => {

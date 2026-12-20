@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest"
+import { Effect } from "effect"
 import type { ToolCallUpdate } from "../src/acp/types"
 import { registerVibeCommands, type CommandEditorLike } from "../src/bridges/commands"
 import { ProcessTracker, selectProcess, type ProcessRow, type TrackedProcess } from "../src/bridges/processes"
+import { runEffect } from "./helpers"
 
 // ---------------------------------------------------------------------------
 // Helpers to build ACP tool call updates the way vibe-acp sends them.
@@ -414,7 +416,7 @@ describe("ProcessTracker.kill", () => {
     const { tracker, notifications } = killTracker(signalLog)
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
 
-    const report = await tracker.kill("ses_1", "1")
+    const report = await runEffect(tracker.kill("ses_1", "1"))
 
     // Shallowest match is pid 1001 (sh -c nuxt dev); its subtree is 1001, 1002, 1003.
     const termed = signalLog.filter((s) => s.sig === "SIGTERM").map((s) => s.pid)
@@ -432,7 +434,7 @@ describe("ProcessTracker.kill", () => {
     const { tracker } = killTracker(signalLog)
     trackStart(tracker, "ses_1", "call_1", "bun test --watch", "process-b")
 
-    await tracker.kill("ses_1", "watch")
+    await runEffect(tracker.kill("ses_1", "watch"))
 
     const termed = signalLog.filter((s) => s.sig === "SIGTERM").map((s) => s.pid)
     expect(termed.sort()).toEqual([1004, 1005])
@@ -443,14 +445,14 @@ describe("ProcessTracker.kill", () => {
     const { tracker } = killTracker(signalLog)
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-abc")
 
-    await tracker.kill("ses_1", "process-ab")
+    await runEffect(tracker.kill("ses_1", "process-ab"))
 
     expect(signalLog.some((s) => s.sig === "SIGTERM")).toBe(true)
   })
 
   it("returns a message when no processes are tracked", async () => {
     const { tracker } = killTracker()
-    const report = await tracker.kill("ses_1", "1")
+    const report = await runEffect(tracker.kill("ses_1", "1"))
     expect(report).toBe("no vibe background processes tracked for this session")
   })
 
@@ -459,7 +461,7 @@ describe("ProcessTracker.kill", () => {
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
     trackStart(tracker, "ses_1", "call_2", "bun test", "process-b")
 
-    const report = await tracker.kill("ses_1", "nonexistent")
+    const report = await runEffect(tracker.kill("ses_1", "nonexistent"))
     expect(report).toContain("no tracked process matches")
     expect(report).toContain("1|2")
   })
@@ -469,7 +471,7 @@ describe("ProcessTracker.kill", () => {
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
     tracker.observe("ses_1", processUpdate("process.stop", "call_2", "process-a"))
 
-    const report = await tracker.kill("ses_1", "1")
+    const report = await runEffect(tracker.kill("ses_1", "1"))
     expect(report).toContain("already stopped")
   })
 
@@ -478,7 +480,7 @@ describe("ProcessTracker.kill", () => {
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
     tracker.observe("ses_1", processUpdate("process.output", "call_2", "process-a", { status: "completed", exitCode: 0 }))
 
-    const report = await tracker.kill("ses_1", "1")
+    const report = await runEffect(tracker.kill("ses_1", "1"))
     expect(report).toContain("already exited")
   })
 
@@ -486,7 +488,7 @@ describe("ProcessTracker.kill", () => {
     const { tracker } = makeTracker({ platform: "win32" })
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
 
-    const report = await tracker.kill("ses_1", "1")
+    const report = await runEffect(tracker.kill("ses_1", "1"))
     expect(report).toContain("not supported on Windows")
   })
 
@@ -494,7 +496,7 @@ describe("ProcessTracker.kill", () => {
     const { tracker } = makeTracker({ childPid: () => undefined })
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
 
-    const report = await tracker.kill("ses_1", "1")
+    const report = await runEffect(tracker.kill("ses_1", "1"))
     expect(report).toContain("vibe-acp is not running")
   })
 
@@ -506,7 +508,7 @@ describe("ProcessTracker.kill", () => {
     })
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
 
-    const report = await tracker.kill("ses_1", "1")
+    const report = await runEffect(tracker.kill("ses_1", "1"))
     expect(report).toContain("could not list OS processes")
     expect(report).toContain("ps failed")
   })
@@ -515,7 +517,7 @@ describe("ProcessTracker.kill", () => {
     const { tracker } = killTracker()
     trackStart(tracker, "ses_1", "call_1", "ls", "process-a")
 
-    const report = await tracker.kill("ses_1", "1")
+    const report = await runEffect(tracker.kill("ses_1", "1"))
     expect(report).toContain("too short to match safely")
   })
 
@@ -523,7 +525,7 @@ describe("ProcessTracker.kill", () => {
     const { tracker } = killTracker()
     trackStart(tracker, "ses_1", "call_1", "nonexistent-command-xyz", "process-a")
 
-    const report = await tracker.kill("ses_1", "1")
+    const report = await runEffect(tracker.kill("ses_1", "1"))
     expect(report).toContain("no running OS process below vibe-acp matches")
   })
 
@@ -532,7 +534,7 @@ describe("ProcessTracker.kill", () => {
     const { tracker } = killTracker(signalLog)
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
 
-    await tracker.kill("ses_1", "1")
+    await runEffect(tracker.kill("ses_1", "1"))
 
     // SIGTERM sent immediately.
     expect(signalLog.filter((s) => s.sig === "SIGTERM").length).toBeGreaterThan(0)
@@ -552,7 +554,7 @@ describe("ProcessTracker.kill", () => {
     const { tracker } = killTracker(signalLog)
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
 
-    await tracker.kill("ses_1", "1")
+    await runEffect(tracker.kill("ses_1", "1"))
     tracker.dispose()
 
     await new Promise((resolve) => setTimeout(resolve, 1600))
@@ -592,7 +594,7 @@ describe("vibe-processes / vibe-process-kill commands", () => {
       childPid: () => undefined, // no OS kill in command tests
       platform: "linux",
     })
-    const commands = new Map<string, { name: string; execute: (input: { sessionID: string; prompt?: string | { text: string } }) => Promise<void> }>()
+    const commands = new Map<string, Parameters<CommandEditorLike["add"]>[0]>()
     const editor: CommandEditorLike = {
       add: (cmd) => commands.set(cmd.name, cmd),
     }
@@ -601,9 +603,10 @@ describe("vibe-processes / vibe-process-kill commands", () => {
       client: {} as never,
       sessions: {} as never,
       processes: tracker,
-      synthetic: async (input) => {
-        synthetics.push({ sessionID: input.sessionID, text: input.text })
-      },
+      synthetic: (input) =>
+        Effect.sync(() => {
+          synthetics.push({ sessionID: input.sessionID, text: input.text })
+        }),
     })
     return { tracker, commands, synthetics, notifications }
   }
@@ -613,7 +616,7 @@ describe("vibe-processes / vibe-process-kill commands", () => {
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-abc")
     trackStart(tracker, "ses_1", "call_2", "bun test", "process-def")
 
-    await commands.get("vibe-processes")!.execute({ sessionID: "ses_1" })
+    await runEffect(commands.get("vibe-processes")!.execute({ sessionID: "ses_1" }))
 
     expect(synthetics).toHaveLength(1)
     expect(synthetics[0]!.text).toContain("vibe processes (2)")
@@ -625,7 +628,7 @@ describe("vibe-processes / vibe-process-kill commands", () => {
 
   it("/vibe-processes reports when nothing is tracked", async () => {
     const { commands, synthetics } = setup()
-    await commands.get("vibe-processes")!.execute({ sessionID: "ses_1" })
+    await runEffect(commands.get("vibe-processes")!.execute({ sessionID: "ses_1" }))
     expect(synthetics[0]!.text).toBe("no vibe background processes tracked for this session")
   })
 
@@ -634,7 +637,7 @@ describe("vibe-processes / vibe-process-kill commands", () => {
     tracker.observe("ses_1", startPending("call_1", "echo hi"))
     tracker.observe("ses_1", startCompleted("call_1", { processId: "process-a", status: "completed", exitCode: 0 }))
 
-    await commands.get("vibe-processes")!.execute({ sessionID: "ses_1" })
+    await runEffect(commands.get("vibe-processes")!.execute({ sessionID: "ses_1" }))
 
     expect(synthetics[0]!.text).toContain("exited(0)")
   })
@@ -644,14 +647,14 @@ describe("vibe-processes / vibe-process-kill commands", () => {
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
     trackStart(tracker, "ses_1", "call_2", "bun test", "process-b")
 
-    await commands.get("vibe-process-kill")!.execute({ sessionID: "ses_1", prompt: "/vibe-process-kill" })
+    await runEffect(commands.get("vibe-process-kill")!.execute({ sessionID: "ses_1", prompt: "/vibe-process-kill" }))
 
     expect(synthetics[0]!.text).toContain("usage: /vibe-process-kill <1|2|id|command>")
   })
 
   it("/vibe-process-kill without args and no processes shows plain usage", async () => {
     const { commands, synthetics } = setup()
-    await commands.get("vibe-process-kill")!.execute({ sessionID: "ses_1" })
+    await runEffect(commands.get("vibe-process-kill")!.execute({ sessionID: "ses_1" }))
     expect(synthetics[0]!.text).toBe("usage: /vibe-process-kill <n|id|command>")
   })
 
@@ -660,7 +663,7 @@ describe("vibe-processes / vibe-process-kill commands", () => {
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
 
     // childPid is undefined in this setup, so kill reports that.
-    await commands.get("vibe-process-kill")!.execute({ sessionID: "ses_1", prompt: "/vibe-process-kill 1" })
+    await runEffect(commands.get("vibe-process-kill")!.execute({ sessionID: "ses_1", prompt: "/vibe-process-kill 1" }))
 
     expect(synthetics[0]!.text).toContain("vibe-acp is not running")
   })
@@ -669,28 +672,29 @@ describe("vibe-processes / vibe-process-kill commands", () => {
     const { tracker, commands, synthetics } = setup()
     trackStart(tracker, "ses_1", "call_1", "nuxt dev", "process-a")
 
-    await commands.get("vibe-process-kill")!.execute({ sessionID: "ses_1", prompt: "/vibe-process-kill nuxt" })
+    await runEffect(commands.get("vibe-process-kill")!.execute({ sessionID: "ses_1", prompt: "/vibe-process-kill nuxt" }))
 
     // "nuxt" matched the command substring; childPid undefined so the report says so.
     expect(synthetics[0]!.text).toContain("vibe-acp is not running")
   })
 
   it("commands degrade gracefully when no tracker is wired", async () => {
-    const commands = new Map<string, { execute: (input: { sessionID: string; prompt?: string | { text: string } }) => Promise<void> }>()
+    const commands = new Map<string, Parameters<CommandEditorLike["add"]>[0]>()
     const editor: CommandEditorLike = { add: (cmd) => commands.set(cmd.name, cmd) }
     const synthetics: { sessionID: string; text: string }[] = []
     registerVibeCommands(editor, {
       client: {} as never,
       sessions: {} as never,
-      synthetic: async (input) => {
-        synthetics.push({ sessionID: input.sessionID, text: input.text })
-      },
+      synthetic: (input) =>
+        Effect.sync(() => {
+          synthetics.push({ sessionID: input.sessionID, text: input.text })
+        }),
     })
 
-    await commands.get("vibe-processes")!.execute({ sessionID: "ses_1" })
+    await runEffect(commands.get("vibe-processes")!.execute({ sessionID: "ses_1" }))
     expect(synthetics[0]!.text).toBe("vibe process tracking is not active")
 
-    await commands.get("vibe-process-kill")!.execute({ sessionID: "ses_1", prompt: "1" })
+    await runEffect(commands.get("vibe-process-kill")!.execute({ sessionID: "ses_1", prompt: "1" }))
     expect(synthetics[1]!.text).toBe("vibe process tracking is not active")
   })
 })

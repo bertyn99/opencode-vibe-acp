@@ -1,3 +1,4 @@
+import { Effect } from "effect"
 import type { AcpClient } from "./acp/client"
 import type { ConfigOption, SessionSetup } from "./acp/types"
 import { MODEL_CONFIG_ID, MODE_CONFIG_ID, THINKING_CONFIG_ID, type CatalogModel, type Thinking } from "./models"
@@ -47,49 +48,62 @@ export function modeOf(options: ConfigOption[] | undefined): string | undefined 
  * is switched through every model (`set_config_option`) and the reported options are read back. The scratch session
  * is closed afterwards. Returns undefined when Vibe does not describe its models this way.
  */
-export async function probeCatalog(
+export function probeCatalog(
   client: AcpClient,
   cwd: string,
   debug?: (message: string, data?: unknown) => void,
-): Promise<CatalogModel[] | undefined> {
-  const setup = await client.request<SessionSetup>("session/new", { cwd, mcpServers: [] })
-  try {
-    const modelOption = findOption(setup.configOptions, MODEL_CONFIG_ID)
-    if (!modelOption?.options?.length) return undefined
-    // Fast path (vibe-acp 3.2.2): every model option carries `_meta.thinking_levels`, so no per-model
-    // `session/set_config_option` switching is needed. The active model's default level still comes from
-    // the thinking option's `currentValue`; other models default to the last advertised level.
-    if (modelOption.options.every((option) => option._meta?.thinking_levels?.length)) {
-      const active = thinkingOf(setup.configOptions)
-      return modelOption.options.map((option) => {
-        const levels = option._meta!.thinking_levels!
-        const isActive = option.value === modelOption.currentValue
-        return {
-          id: option.value,
-          name: option.name || option.value,
-          thinking: { levels: [...levels], default: isActive && active ? active.default : levels[levels.length - 1]! },
-        }
-      })
-    }
-    const models: CatalogModel[] = []
-    for (const option of modelOption.options) {
-      const base: CatalogModel = { id: option.value, name: option.name || option.value }
-      try {
-        const configured = await client.request<{ configOptions?: ConfigOption[] }>("session/set_config_option", {
-          sessionId: setup.sessionId,
-          configId: modelOption.id,
-          value: option.value,
+): Effect.Effect<CatalogModel[] | undefined, Error> {
+  return Effect.gen(function* () {
+    const setup = yield* client.request<SessionSetup>("session/new", { cwd, mcpServers: [] })
+    return yield* Effect.gen(function* () {
+      const modelOption = findOption(setup.configOptions, MODEL_CONFIG_ID)
+      if (!modelOption?.options?.length) return undefined
+      // Fast path (vibe-acp 3.2.2): every model option carries `_meta.thinking_levels`, so no per-model
+      // `session/set_config_option` switching is needed. The active model's default level still comes from
+      // the thinking option's `currentValue`; other models default to the last advertised level.
+      if (modelOption.options.every((option) => option._meta?.thinking_levels?.length)) {
+        const active = thinkingOf(setup.configOptions)
+        return modelOption.options.map((option) => {
+          const levels = option._meta!.thinking_levels!
+          const isActive = option.value === modelOption.currentValue
+          return {
+            id: option.value,
+            name: option.name || option.value,
+            thinking: { levels: [...levels], default: isActive && active ? active.default : levels[levels.length - 1]! },
+          }
         })
+      }
+      const models: CatalogModel[] = []
+      for (const option of modelOption.options) {
+        const base: CatalogModel = { id: option.value, name: option.name || option.value }
+        // An odd model must not hide the others; list it without levels.
+        const configured = yield* client
+          .request<{ configOptions?: ConfigOption[] }>("session/set_config_option", {
+            sessionId: setup.sessionId,
+            configId: modelOption.id,
+            value: option.value,
+          })
+          .pipe(
+            Effect.catch((error: Error) => {
+              debug?.("probe: model skipped levels", { model: option.value, error: String(error) })
+              return Effect.succeed(undefined)
+            }),
+          )
+        if (!configured) {
+          models.push(base)
+          continue
+        }
         const thinking = thinkingOf(configured.configOptions)
         models.push(thinking ? { ...base, thinking } : base)
-      } catch (error) {
-        // An odd model must not hide the others; list it without levels.
-        debug?.("probe: model skipped levels", { model: option.value, error: String(error) })
-        models.push(base)
       }
-    }
-    return models
-  } finally {
-    await client.request("session/close", { sessionId: setup.sessionId }).catch(() => {})
-  }
+      return models
+    }).pipe(
+      Effect.ensuring(
+        client.request("session/close", { sessionId: setup.sessionId }).pipe(
+          Effect.catch((_: Error) => Effect.void),
+          Effect.asVoid,
+        ),
+      ),
+    )
+  })
 }

@@ -1,14 +1,14 @@
 import type { Plugin } from "@opencode/plugin/effect"
-import { Effect, type Scope } from "effect"
+import { Cause, Effect, type Scope } from "effect"
 import type { AcpClient } from "../acp/client"
 import { PROVIDER_ID, PROVIDER_NAME } from "../models"
 
 type Ctx = Plugin.Context
 
 export interface AuthIntegrationHandle {
-  dispose: () => Promise<void>
-  reportAuthRequired: (message?: string) => Promise<void>
-  clearStatus: () => Promise<void>
+  dispose: () => Effect.Effect<void>
+  reportAuthRequired: (message?: string) => Effect.Effect<void>
+  clearStatus: () => Effect.Effect<void>
 }
 
 interface DelegatedStartMeta {
@@ -20,20 +20,20 @@ interface DelegatedStartMeta {
 const METHOD_BROWSER_ID = "vibe-browser"
 
 const noopHandle: AuthIntegrationHandle = {
-  dispose: async () => {},
-  reportAuthRequired: async () => {},
-  clearStatus: async () => {},
+  dispose: () => Effect.void,
+  reportAuthRequired: () => Effect.void,
+  clearStatus: () => Effect.void,
 }
 
 /**
  * Registers the `vibe` integration (browser OAuth, `vibe --setup` command, `MISTRAL_API_KEY` env) through
  * `ctx.integration.transform`. Returns an Effect so the registration is owned by the plugin scope; the
- * connection status helpers stay plain async closures because they run later, at request time.
+ * connection status helpers are Effects too — they run later, at request time, yielded by the caller.
  */
 export function registerAuthIntegration(deps: {
   ctx: Ctx
   client: AcpClient
-  onAuthenticated?: () => Promise<void>
+  onAuthenticated?: () => Effect.Effect<void, unknown>
   debug?: (message: string, data?: unknown) => void
 }): Effect.Effect<AuthIntegrationHandle, unknown, Scope.Scope> {
   const { ctx, client, onAuthenticated, debug } = deps
@@ -45,33 +45,37 @@ export function registerAuthIntegration(deps: {
     const activeConnection = () =>
       connection?.active?.(PROVIDER_ID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
 
-    const clearStatus = async () => {
-      try {
+    const clearStatus = (): Effect.Effect<void> =>
+      Effect.gen(function* () {
         const activeEffect = activeConnection()
-        const active = activeEffect ? await Effect.runPromise(activeEffect) : undefined
+        const active = activeEffect ? yield* activeEffect : undefined
         if (!active) return
         const status = connection?.status?.({ integrationID: PROVIDER_ID, connection: active, status: undefined })
-        if (status) await Effect.runPromise(status)
-      } catch (error) {
-        debug?.("clear integration status failed", String(error))
-      }
-    }
+        if (status) yield* status
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() => debug?.("clear integration status failed", String(Cause.squash(cause)))),
+        ),
+      )
 
-    const reportAuthRequired = async (message = "Mistral Vibe sign-in required. Re-authenticate via /connect or `vibe --setup`.") => {
-      try {
+    const reportAuthRequired = (
+      message = "Mistral Vibe sign-in required. Re-authenticate via /connect or `vibe --setup`.",
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
         const activeEffect = activeConnection()
-        const active = activeEffect ? await Effect.runPromise(activeEffect) : undefined
+        const active = activeEffect ? yield* activeEffect : undefined
         if (!active) return
         const status = connection?.status?.({
           integrationID: PROVIDER_ID,
           connection: active,
           status: { status: "needs_auth", message },
         })
-        if (status) await Effect.runPromise(status)
-      } catch (error) {
-        debug?.("report integration status failed", String(error))
-      }
-    }
+        if (status) yield* status
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() => debug?.("report integration status failed", String(Cause.squash(cause)))),
+        ),
+      )
 
     const registration = yield* integration.transform((editor) => {
       editor.update?.(PROVIDER_ID, (item) => {
@@ -88,25 +92,38 @@ export function registerAuthIntegration(deps: {
         // Effect when the user picks the method (the fake host in test/support mirrors this by
         // running returned Effects with `Effect.runPromise`).
         authorize: () =>
-          Effect.promise(async () => {
-            const started = await client.request<{ _meta?: { "browser-auth-delegated"?: DelegatedStartMeta } }>("authenticate", {
-              methodId: "browser-auth-delegated",
-              action: "start",
-            })
+          Effect.gen(function* () {
+            const started = yield* client.request<{ _meta?: { "browser-auth-delegated"?: DelegatedStartMeta } }>(
+              "authenticate",
+              {
+                methodId: "browser-auth-delegated",
+                action: "start",
+              },
+            )
             const meta = started?._meta?.["browser-auth-delegated"]
             if (!meta?.attemptId || !meta?.signInUrl) {
-              throw new Error("vibe-acp did not return browser-auth-delegated metadata; upgrade vibe-acp or run `vibe --setup`")
+              return yield* Effect.fail(
+                new Error(
+                  "vibe-acp did not return browser-auth-delegated metadata; upgrade vibe-acp or run `vibe --setup`",
+                ),
+              )
             }
             const attemptId = meta.attemptId
             const expiresAt = meta.expiresAt ? Date.parse(meta.expiresAt) : undefined
-            const callback = Effect.promise(async () => {
-              await client.request("authenticate", {
+            const callback = Effect.gen(function* () {
+              yield* client.request("authenticate", {
                 methodId: "browser-auth-delegated",
                 action: "complete",
                 attemptId,
               })
-              await clearStatus()
-              await onAuthenticated?.().catch((error) => debug?.("post-auth refresh failed", String(error)))
+              yield* clearStatus()
+              if (onAuthenticated) {
+                yield* onAuthenticated().pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.sync(() => debug?.("post-auth refresh failed", String(Cause.squash(cause)))),
+                  ),
+                )
+              }
               return {
                 type: "oauth" as const,
                 methodID: METHOD_BROWSER_ID as never,
@@ -125,9 +142,9 @@ export function registerAuthIntegration(deps: {
             }
           }),
         revoke: () =>
-          Effect.promise(async () => {
-            await client.logout()
-            await clearStatus()
+          Effect.gen(function* () {
+            yield* client.logout()
+            yield* clearStatus()
           }),
       })
 
@@ -149,16 +166,14 @@ export function registerAuthIntegration(deps: {
         },
       })
     }).pipe(
-      Effect.catchCause((error) => {
-        debug?.("integration transform failed; continuing without auth integration", String(error))
+      Effect.catchCause((cause) => {
+        debug?.("integration transform failed; continuing without auth integration", String(Cause.squash(cause)))
         return Effect.succeed(undefined)
       }),
     )
 
     return {
-      dispose: async () => {
-        if (registration) await Effect.runPromise(registration.dispose)
-      },
+      dispose: () => (registration ? registration.dispose : Effect.void),
       reportAuthRequired,
       clearStatus,
     } satisfies AuthIntegrationHandle

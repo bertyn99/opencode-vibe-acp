@@ -1,4 +1,5 @@
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { Effect } from "effect"
 import type { AcpClient } from "./acp/client"
 import { contentText } from "./acp/content"
 import {
@@ -23,9 +24,9 @@ import { ANY_REPLY, assistantHash, groups as fingerprint, type Group, type ToolI
 import { catchUpContent, flattenContent, userContent, type Rendered } from "./sync/render"
 
 export interface SessionStore {
-  get(key: string): Promise<unknown>
-  set(key: string, value: SessionRecord): Promise<void>
-  remove(key: string): Promise<void>
+  get(key: string): Effect.Effect<unknown, Error>
+  set(key: string, value: SessionRecord): Effect.Effect<void, Error>
+  remove(key: string): Effect.Effect<void, Error>
 }
 
 export interface RunRequest {
@@ -111,7 +112,7 @@ export class VibeSessions {
     private readonly options: SessionsOptions,
   ) {}
 
-  run(request: RunRequest): Promise<RunOutcome> {
+  run(request: RunRequest): Effect.Effect<RunOutcome, Error> {
     if (!request.primary || !request.sessionID) return this.throwaway(request)
     return this.serialized(request.sessionID, () => this.primary(request.sessionID!, request))
   }
@@ -132,14 +133,18 @@ export class VibeSessions {
    * Forgets a deleted chat session: drops the stored mapping and deletes the Vibe-side conversation via
    * ACP `session/delete` (vibe-acp 3.2.1+). Best-effort — a dead vibe process must not break the delete.
    */
-  async forget(sessionID: string): Promise<string | undefined> {
-    const record = await this.load(sessionID)
-    this.stopIdle(sessionID)
-    this.live.delete(sessionID)
-    this.lastPromptMessage.delete(sessionID)
-    await this.store.remove(STORAGE_PREFIX + sessionID)
-    if (record) await this.client.deleteSession(record.acpSessionId).catch(() => {})
-    return record?.acpSessionId
+  forget(sessionID: string): Effect.Effect<string | undefined, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const record = yield* this.load(sessionID)
+      this.stopIdle(sessionID)
+      this.live.delete(sessionID)
+      this.lastPromptMessage.delete(sessionID)
+      yield* this.store.remove(STORAGE_PREFIX + sessionID)
+      if (record) {
+        yield* this.client.deleteSession(record.acpSessionId).pipe(Effect.catch((_: Error) => Effect.void))
+      }
+      return record?.acpSessionId
+    })
   }
 
   /** The OpenCode session a live Vibe conversation belongs to (for interactive permission prompts). */
@@ -149,7 +154,7 @@ export class VibeSessions {
   }
 
   /** The stored record of an OpenCode session, if any. */
-  async recordOf(sessionID: string): Promise<SessionRecord | undefined> {
+  recordOf(sessionID: string): Effect.Effect<SessionRecord | undefined, Error> {
     return this.load(sessionID)
   }
 
@@ -157,49 +162,53 @@ export class VibeSessions {
    * Native fork: ACP `session/fork` of the parent's conversation, with a new record for the child copying the
    * parent's history (best-effort — when it fails or the history later diverges, `decide()` replays fresh).
    */
-  async fork(childID: string, parentID: string): Promise<void> {
-    const parent = await this.load(parentID)
-    if (!parent) return
-    const result = await this.client
-      .request<{ sessionId?: string }>("session/fork", {
-        sessionId: parent.acpSessionId,
+  fork(childID: string, parentID: string): Effect.Effect<void, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const parent = yield* this.load(parentID)
+      if (!parent) return yield* Effect.void
+      const result = yield* this.client
+        .request<{ sessionId?: string }>("session/fork", {
+          sessionId: parent.acpSessionId,
+          cwd: this.options.cwd,
+          mcpServers: this.options.mcpServers ?? [],
+        })
+        .pipe(Effect.catch((_: Error) => Effect.succeed(undefined)))
+      if (!result?.sessionId) return yield* Effect.void
+      yield* this.save(childID, {
+        v: 1,
+        acpSessionId: result.sessionId,
+        model: parent.model,
         cwd: this.options.cwd,
-        mcpServers: this.options.mcpServers ?? [],
+        history: [...parent.history],
       })
-      .catch(() => undefined)
-    if (!result?.sessionId) return
-    await this.save(childID, {
-      v: 1,
-      acpSessionId: result.sessionId,
-      model: parent.model,
-      cwd: this.options.cwd,
-      history: [...parent.history],
+      this.live.set(childID, { acpSessionId: result.sessionId, generation: this.client.generation, model: parent.model })
     })
-    this.live.set(childID, { acpSessionId: result.sessionId, generation: this.client.generation, model: parent.model })
   }
 
   /** Pushes an OpenCode session title to Vibe's session list (best-effort; standard `session/set_title` first). */
-  async rename(sessionID: string, title: string): Promise<void> {
-    const record = await this.load(sessionID)
-    if (!record) return
-    const clean = sanitizeTitle(title)
-    if (!clean) return
-    await this.client.setTitle(record.acpSessionId, clean).catch(() => {})
+  rename(sessionID: string, title: string): Effect.Effect<void, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const record = yield* this.load(sessionID)
+      if (!record) return yield* Effect.void
+      const clean = sanitizeTitle(title)
+      if (!clean) return yield* Effect.void
+      yield* this.client.setTitle(record.acpSessionId, clean).pipe(Effect.catch((_: Error) => Effect.void))
+    })
   }
 
   /** Sets the Vibe session mode of an OpenCode session; returns the applied mode, or undefined when it has no conversation. */
-  async setMode(sessionID: string, mode: string): Promise<string | undefined> {
-    return this.serialized(sessionID, async () => {
-      const live = await this.ensureLive(sessionID)
-      if (!live) return undefined
-      this.stopIdle(sessionID)
-      try {
-        await this.applyMode(live, mode)
-        return live.mode
-      } finally {
-        this.schedule(sessionID)
-      }
-    })
+  setMode(sessionID: string, mode: string): Effect.Effect<string | undefined, Error> {
+    return this.serialized(sessionID, () =>
+      Effect.gen({ self: this }, function* () {
+        const live = yield* this.ensureLive(sessionID)
+        if (!live) return undefined
+        this.stopIdle(sessionID)
+        return yield* this.applyMode(live, mode).pipe(
+          Effect.map(() => live.mode),
+          Effect.ensuring(Effect.sync(() => this.schedule(sessionID))),
+        )
+      }),
+    )
   }
 
   /** Returns the currently tracked Vibe mode for a live OpenCode session, if known. */
@@ -211,301 +220,329 @@ export class VibeSessions {
    * Runs `fn` with an active `acpSessionId` for `sessionID`, reusing a live/reattached conversation when
    * available or opening a short-lived scratch session and closing it in `finally`.
    */
-  async withSessionId<T>(sessionID: string | undefined, fn: (acpSessionId: string) => Promise<T>): Promise<T> {
-    if (sessionID) {
-      const existing = await this.resolveLive(sessionID)
-      if (existing) return fn(existing)
-    }
-    const scratch = await this.create(false)
-    try {
-      return await fn(scratch.acpSessionId)
-    } finally {
-      await this.close(scratch.acpSessionId)
-    }
+  withSessionId<T>(
+    sessionID: string | undefined,
+    fn: (acpSessionId: string) => Effect.Effect<T, Error>,
+  ): Effect.Effect<T, Error> {
+    return Effect.gen({ self: this }, function* () {
+      if (sessionID) {
+        const existing = yield* this.resolveLive(sessionID)
+        if (existing) return yield* fn(existing)
+      }
+      const scratch = yield* this.create(false)
+      return yield* fn(scratch.acpSessionId).pipe(Effect.ensuring(this.close(scratch.acpSessionId)))
+    })
   }
 
   /** Resolves a live `acpSessionId` for `sessionID`, reattaching from disk if needed. Returns undefined if none/missing. */
-  async resolveLive(sessionID: string): Promise<string | undefined> {
-    return this.serialized(sessionID, async () => {
-      const live = await this.ensureLive(sessionID)
-      if (!live) return undefined
-      this.schedule(sessionID)
-      return live.acpSessionId
-    })
+  resolveLive(sessionID: string): Effect.Effect<string | undefined, Error> {
+    return this.serialized(sessionID, () =>
+      Effect.gen({ self: this }, function* () {
+        const live = yield* this.ensureLive(sessionID)
+        if (!live) return undefined
+        this.schedule(sessionID)
+        return live.acpSessionId
+      }),
+    )
   }
 
   /**
    * Sends a slash command prompt (e.g. `/compact`, `/reload`, `/mcp`) on an existing live/reattached session.
    * Returns undefined if `sessionID` has no Vibe conversation yet.
    */
-  async promptOnSession(
+  promptOnSession(
     sessionID: string,
     text: string,
     signal?: AbortSignal,
-  ): Promise<{ text: string; updates: SessionUpdate[]; result: PromptResult } | undefined> {
-    return this.serialized(sessionID, async () => {
-      const live = await this.ensureLive(sessionID)
-      if (!live) return undefined
-      this.stopIdle(sessionID)
-      try {
+  ): Effect.Effect<{ text: string; updates: SessionUpdate[]; result: PromptResult } | undefined, Error> {
+    return this.serialized(sessionID, () =>
+      Effect.gen({ self: this }, function* () {
+        const live = yield* this.ensureLive(sessionID)
+        if (!live) return undefined
+        this.stopIdle(sessionID)
         const updates: SessionUpdate[] = []
         let replyText = ""
-        const result = await this.client.prompt(
-          live.acpSessionId,
-          [{ type: "text", text }],
-          (update) => {
-            updates.push(update)
-            if (update.sessionUpdate === "config_option_update") this.syncLive(live, (update as ConfigOptionUpdate).configOptions)
-            if (update.sessionUpdate === "agent_message_chunk" && "content" in update) {
-              replyText += contentText(update.content)
-            }
-          },
-          signal,
-        )
-        return { text: replyText, updates, result }
-      } finally {
-        this.schedule(sessionID)
-      }
-    })
+        return yield* this.client
+          .prompt(
+            live.acpSessionId,
+            [{ type: "text", text }],
+            (update) => {
+              updates.push(update)
+              if (update.sessionUpdate === "config_option_update") this.syncLive(live, (update as ConfigOptionUpdate).configOptions)
+              if (update.sessionUpdate === "agent_message_chunk" && "content" in update) {
+                replyText += contentText(update.content)
+              }
+            },
+            signal,
+          )
+          .pipe(
+            Effect.map((result) => ({ text: replyText, updates, result })),
+            Effect.ensuring(Effect.sync(() => this.schedule(sessionID))),
+          )
+      }),
+    )
   }
 
-  private async ensureLive(sessionID: string): Promise<Live | undefined> {
-    const live = this.live.get(sessionID)
-    if (live && live.generation === this.client.generation && this.client.running) return live
-    const record = await this.load(sessionID)
-    if (!record) return undefined
-    const status = await this.reattach(sessionID, record)
-    if (status !== "ok") return undefined
-    return this.live.get(sessionID)
+  private ensureLive(sessionID: string): Effect.Effect<Live | undefined, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const live = this.live.get(sessionID)
+      if (live && live.generation === this.client.generation && this.client.running) return live
+      const record = yield* this.load(sessionID)
+      if (!record) return undefined
+      const status = yield* this.reattach(sessionID, record)
+      if (status !== "ok") return undefined
+      return this.live.get(sessionID)
+    })
   }
 
   /**
    * Replays `session/load` on an existing conversation to collect user `messageId`s in order.
    * Used as a fallback by `RewindBridge` when `user_message_chunk` omitted `messageId` during `session/prompt`.
    */
-  async loadEntryIds(sessionID: string): Promise<string[]> {
-    return this.serialized(sessionID, async () => {
-      const live = await this.ensureLive(sessionID)
-      if (!live) return []
-      this.stopIdle(sessionID)
-      const ids: string[] = []
-      let lastId: string | undefined
-      const release = this.client.listen(live.acpSessionId, (update) => {
-        if (update.sessionUpdate !== "user_message_chunk") return
-        const msgId = (update as { messageId?: unknown }).messageId
-        if (typeof msgId === "string" && msgId && msgId !== lastId) {
-          lastId = msgId
-          ids.push(msgId)
-        }
-      })
-      try {
-        await this.client.request("session/load", {
-          sessionId: live.acpSessionId,
-          cwd: this.options.cwd,
-          mcpServers: this.options.mcpServers ?? [],
+  loadEntryIds(sessionID: string): Effect.Effect<string[], Error> {
+    return this.serialized(sessionID, () =>
+      Effect.gen({ self: this }, function* () {
+        const live = yield* this.ensureLive(sessionID)
+        if (!live) return []
+        this.stopIdle(sessionID)
+        const ids: string[] = []
+        let lastId: string | undefined
+        const release = this.client.listen(live.acpSessionId, (update) => {
+          if (update.sessionUpdate !== "user_message_chunk") return
+          const msgId = (update as { messageId?: unknown }).messageId
+          if (typeof msgId === "string" && msgId && msgId !== lastId) {
+            lastId = msgId
+            ids.push(msgId)
+          }
         })
-        return ids
-      } catch (error) {
-        this.options.debug?.("session/load for entry ids failed", String(error))
-        return []
-      } finally {
-        release()
-        this.schedule(sessionID)
-      }
-    })
+        return yield* this.client
+          .request("session/load", {
+            sessionId: live.acpSessionId,
+            cwd: this.options.cwd,
+            mcpServers: this.options.mcpServers ?? [],
+          })
+          .pipe(
+            Effect.map(() => ids),
+            Effect.catch((error: Error) =>
+              Effect.sync(() => {
+                this.options.debug?.("session/load for entry ids failed", String(error))
+                return []
+              }),
+            ),
+            Effect.ensuring(
+              Effect.sync(() => {
+                release()
+                this.schedule(sessionID)
+              }),
+            ),
+          )
+      }),
+    )
   }
 
   /** Updates the persisted SessionRecord for `sessionID` if one exists. */
-  async updateRecord(sessionID: string, updater: (record: SessionRecord) => SessionRecord): Promise<void> {
-    await this.serialized(sessionID, async () => {
-      const record = await this.load(sessionID)
-      if (!record) return
-      await this.save(sessionID, updater(record))
+  updateRecord(sessionID: string, updater: (record: SessionRecord) => SessionRecord): Effect.Effect<void, Error> {
+    return this.serialized(sessionID, () =>
+      Effect.gen({ self: this }, function* () {
+        const record = yield* this.load(sessionID)
+        if (!record) return yield* Effect.void
+        yield* this.save(sessionID, updater(record))
+      }),
+    )
+  }
+
+  private primary(sessionID: string, request: RunRequest): Effect.Effect<RunOutcome, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const groups = fingerprint(request.prompt)
+      const record = yield* this.load(sessionID)
+      const compactedMatched = Boolean(
+        record?.compactedSummary &&
+          groups.length >= 2 &&
+          compactedPrefixMatches(request.prompt, groups, record.compactedSummary),
+      )
+      let decision = decide(groups, record, compactedMatched)
+      // The recorded conversation, when verified not to exist in Vibe any more (nothing to retire then).
+      let recordGone = false
+      let reattached = false
+      this.stopIdle(sessionID)
+      return yield* Effect.gen({ self: this }, function* () {
+        if (decision.kind === "continue" && record) {
+          const live = this.live.get(sessionID)
+          // After a crash the generation only changes on the next spawn, so a dead process must not look usable.
+          const usable =
+            this.client.running && live?.acpSessionId === record.acpSessionId && live.generation === this.client.generation
+          if (!usable) {
+            // The old conversation keeps working in its own directory, so a changed cwd just starts a new one.
+            if (record.cwd !== this.options.cwd) {
+              decision = { kind: "fresh", reason: "diverged" }
+              recordGone = true
+            } else {
+              const status = yield* this.reattach(sessionID, record)
+              if (status === "ok") reattached = true
+              else {
+                // "busy": the conversation is leased by another OpenCode instance working on this session.
+                // The turn still goes ahead on a fresh conversation replayed from OpenCode's own transcript,
+                // and the other instance keeps its (still-live) conversation untouched.
+                decision = { kind: "fresh", reason: status === "busy" ? "elsewhere" : "diverged" }
+                recordGone = true
+              }
+            }
+          }
+        }
+
+        const continuing = decision.kind === "continue"
+        const rendered =
+          decision.kind === "continue" ? continued(request.prompt, groups, decision) : replayed(request.prompt, groups)
+        const previous = this.live.get(sessionID)
+        const live = continuing
+          ? previous!
+          : (yield* this.create(true, this.options.resolveInitialMode?.(sessionID, request.headerAgent), request))
+        if (!continuing) this.live.set(sessionID, live)
+        const mode: RunMode = continuing ? (reattached ? "reattached" : "continue") : "fresh"
+        const reason = decision.kind === "fresh" ? describeReason(record ? decision.reason : "no-record") : undefined
+
+        let text = ""
+        let vibeEntryId: string | undefined
+        let sent = false
+        let engaged = false
+        const tools = new Map<string, ToolIdentity>()
+        const onUpdate = (update: SessionUpdate) => {
+          engaged = true
+          // vibe-acp 3.2.2 pushes config_option_update when org config or the catalog changes: keep the live
+          // model/level/mode in sync so the next turn does not fight the update with stale set_config_option calls.
+          if (update.sessionUpdate === "config_option_update") this.syncLive(live, (update as ConfigOptionUpdate).configOptions)
+          if (update.sessionUpdate === "user_message_chunk") {
+            const msgId = (update as { messageId?: unknown }).messageId
+            if (typeof msgId === "string" && msgId) vibeEntryId = msgId
+          }
+          if (update.sessionUpdate === "agent_message_chunk") text += contentText((update as { content?: unknown }).content)
+          if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+            const call = update as ToolCallUpdate
+            if (call.toolCallId) {
+              const done = (live.done ??= new Set())
+              // Vibe replays the transcript on `session/load`; a call it already finished must not be streamed again.
+              if (done.has(call.toolCallId)) return
+              if (call.status === "completed" || call.status === "failed") done.add(call.toolCallId)
+              if (!tools.has(call.toolCallId)) tools.set(call.toolCallId, toolIdentity(call))
+            }
+            this.options.onToolCall?.(sessionID, call)
+          }
+          request.onUpdate(update)
+        }
+
+        // A new conversation replaces the recorded one only once the turn reached Vibe; until then the old one stays.
+        const abandon = () =>
+          Effect.gen({ self: this }, function* () {
+            if (!continuing) {
+              if (previous) this.live.set(sessionID, previous)
+              else this.live.delete(sessionID)
+              yield* this.close(live.acpSessionId)
+            }
+            this.schedule(sessionID)
+          })
+        const opencodeMessageId = this.lastPromptMessage.get(sessionID)
+        const commit = (reply: string) =>
+          Effect.gen({ self: this }, function* () {
+            const priorTurns = continuing ? (record?.turns ?? []).filter((t) => t.groupIndex < groups.length - 1) : []
+            const lastUserGroupIndex = groups.length - 1
+            const turns =
+              opencodeMessageId && lastUserGroupIndex >= 0
+                ? [...priorTurns, { opencodeMessageId, ...(vibeEntryId ? { vibeEntryId } : {}), groupIndex: lastUserGroupIndex }]
+                : priorTurns.length > 0
+                  ? priorTurns
+                  : undefined
+            yield* this.save(sessionID, {
+              v: 1,
+              acpSessionId: live.acpSessionId,
+              model: request.modelId,
+              cwd: this.options.cwd,
+              history: [...groups.map((group) => group.hash), reply],
+              ...(turns ? { turns } : {}),
+            })
+            if (opencodeMessageId) this.lastPromptMessage.delete(sessionID)
+            if (!continuing) {
+              // Close what this turn replaced, but never the conversation that just answered.
+              const retired = new Set([recordGone ? undefined : record?.acpSessionId, previous?.acpSessionId])
+              retired.delete(live.acpSessionId)
+              for (const id of retired) if (id) yield* this.close(id)
+            }
+            this.schedule(sessionID)
+          })
+
+        const turn = Effect.gen({ self: this }, function* () {
+          yield* this.applyConfig(live, request)
+          return yield* this.client.prompt(live.acpSessionId, rendered.blocks, onUpdate, request.signal, () => {
+            sent = true
+          })
+        })
+        const result = yield* turn.pipe(
+          Effect.catch((error: Error) =>
+            Effect.gen({ self: this }, function* () {
+              // An RPC error before Vibe produced anything is a refusal: it did not take the message. Anything else after the
+              // request was written (crash, exit, error mid-stream) may have, and replaying it would show Vibe the message twice.
+              const delivered = sent && (engaged || !(error instanceof AcpRpcError))
+              if (!delivered) {
+                yield* abandon()
+              } else {
+                yield* commit(ANY_REPLY)
+              }
+              return yield* Effect.fail(error)
+            }),
+          ),
+        )
+
+        const finished = result.stopReason === "end_turn" && (text.trim() !== "" || tools.size > 0)
+        yield* commit(finished ? assistantHash(text, [...tools.values()]) : ANY_REPLY)
+        return { result, mode, reason, acpSessionId: live.acpSessionId, sent: rendered.blocks, warnings: rendered.warnings }
+      }).pipe(Effect.ensuring(Effect.sync(() => this.schedule(sessionID))))
     })
   }
 
-  private async primary(sessionID: string, request: RunRequest): Promise<RunOutcome> {
-    const groups = fingerprint(request.prompt)
-    const record = await this.load(sessionID)
-    const compactedMatched = Boolean(
-      record?.compactedSummary &&
-        groups.length >= 2 &&
-        compactedPrefixMatches(request.prompt, groups, record.compactedSummary),
-    )
-    let decision = decide(groups, record, compactedMatched)
-    // The recorded conversation, when verified not to exist in Vibe any more (nothing to retire then).
-    let recordGone = false
-    let reattached = false
-    this.stopIdle(sessionID)
-    try {
-
-    if (decision.kind === "continue" && record) {
-      const live = this.live.get(sessionID)
-      // After a crash the generation only changes on the next spawn, so a dead process must not look usable.
-      const usable =
-        this.client.running && live?.acpSessionId === record.acpSessionId && live.generation === this.client.generation
-      if (!usable) {
-        // The old conversation keeps working in its own directory, so a changed cwd just starts a new one.
-        if (record.cwd !== this.options.cwd) {
-          decision = { kind: "fresh", reason: "diverged" }
-          recordGone = true
-        } else {
-          const status = await this.reattach(sessionID, record)
-          if (status === "ok") reattached = true
-          else {
-            // "busy": the conversation is leased by another OpenCode instance working on this session.
-            // The turn still goes ahead on a fresh conversation replayed from OpenCode's own transcript,
-            // and the other instance keeps its (still-live) conversation untouched.
-            decision = { kind: "fresh", reason: status === "busy" ? "elsewhere" : "diverged" }
-            recordGone = true
-          }
-        }
-      }
-    }
-
-    const continuing = decision.kind === "continue"
-    const rendered = decision.kind === "continue" ? continued(request.prompt, groups, decision) : replayed(request.prompt, groups)
-    const previous = this.live.get(sessionID)
-    const live = continuing ? previous! : await this.create(true, this.options.resolveInitialMode?.(sessionID, request.headerAgent), request)
-    if (!continuing) this.live.set(sessionID, live)
-    const mode: RunMode = continuing ? (reattached ? "reattached" : "continue") : "fresh"
-    const reason = decision.kind === "fresh" ? describeReason(record ? decision.reason : "no-record") : undefined
-
-    let text = ""
-    let vibeEntryId: string | undefined
-    let sent = false
-    let engaged = false
-    const tools = new Map<string, ToolIdentity>()
-    const onUpdate = (update: SessionUpdate) => {
-      engaged = true
-      // vibe-acp 3.2.2 pushes config_option_update when org config or the catalog changes: keep the live
-      // model/level/mode in sync so the next turn does not fight the update with stale set_config_option calls.
-      if (update.sessionUpdate === "config_option_update") this.syncLive(live, (update as ConfigOptionUpdate).configOptions)
-      if (update.sessionUpdate === "user_message_chunk") {
-        const msgId = (update as { messageId?: unknown }).messageId
-        if (typeof msgId === "string" && msgId) vibeEntryId = msgId
-      }
-      if (update.sessionUpdate === "agent_message_chunk") text += contentText((update as { content?: unknown }).content)
-      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-        const call = update as ToolCallUpdate
-        if (call.toolCallId) {
-          const done = (live.done ??= new Set())
-          // Vibe replays the transcript on `session/load`; a call it already finished must not be streamed again.
-          if (done.has(call.toolCallId)) return
-          if (call.status === "completed" || call.status === "failed") done.add(call.toolCallId)
-          if (!tools.has(call.toolCallId)) tools.set(call.toolCallId, toolIdentity(call))
-        }
-        this.options.onToolCall?.(sessionID, call)
-      }
-      request.onUpdate(update)
-    }
-
-    // A new conversation replaces the recorded one only once the turn reached Vibe; until then the old one stays.
-    const abandon = async () => {
-      if (!continuing) {
-        if (previous) this.live.set(sessionID, previous)
-        else this.live.delete(sessionID)
-        await this.close(live.acpSessionId)
-      }
-      this.schedule(sessionID)
-    }
-    const opencodeMessageId = this.lastPromptMessage.get(sessionID)
-    const commit = async (reply: string) => {
-      const priorTurns = continuing ? (record?.turns ?? []).filter((t) => t.groupIndex < groups.length - 1) : []
-      const lastUserGroupIndex = groups.length - 1
-      const turns =
-        opencodeMessageId && lastUserGroupIndex >= 0
-          ? [...priorTurns, { opencodeMessageId, ...(vibeEntryId ? { vibeEntryId } : {}), groupIndex: lastUserGroupIndex }]
-          : priorTurns.length > 0
-            ? priorTurns
-            : undefined
-      await this.save(sessionID, {
-        v: 1,
-        acpSessionId: live.acpSessionId,
-        model: request.modelId,
-        cwd: this.options.cwd,
-        history: [...groups.map((group) => group.hash), reply],
-        ...(turns ? { turns } : {}),
-      })
-      if (opencodeMessageId) this.lastPromptMessage.delete(sessionID)
-      if (!continuing) {
-        // Close what this turn replaced, but never the conversation that just answered.
-        const retired = new Set([recordGone ? undefined : record?.acpSessionId, previous?.acpSessionId])
-        retired.delete(live.acpSessionId)
-        for (const id of retired) if (id) await this.close(id)
-      }
-      this.schedule(sessionID)
-    }
-
-    let result: PromptResult
-    try {
-      await this.applyConfig(live, request)
-      result = await this.client.prompt(live.acpSessionId, rendered.blocks, onUpdate, request.signal, () => {
-        sent = true
-      })
-    } catch (error) {
-      // An RPC error before Vibe produced anything is a refusal: it did not take the message. Anything else after the
-      // request was written (crash, exit, error mid-stream) may have, and replaying it would show Vibe the message twice.
-      const delivered = sent && (engaged || !(error instanceof AcpRpcError))
-      if (!delivered) {
-        await abandon()
-        throw error
-      }
-      await commit(ANY_REPLY)
-      throw error
-    }
-
-    const finished = result.stopReason === "end_turn" && (text.trim() !== "" || tools.size > 0)
-    await commit(finished ? assistantHash(text, [...tools.values()]) : ANY_REPLY)
-    return { result, mode, reason, acpSessionId: live.acpSessionId, sent: rendered.blocks, warnings: rendered.warnings }
-    } finally {
-      this.schedule(sessionID)
-    }
+  private throwaway(request: RunRequest): Effect.Effect<RunOutcome, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const live = yield* this.create(false)
+      const rendered = flattenContent(request.prompt)
+      return yield* Effect.gen({ self: this }, function* () {
+        yield* this.applyConfig(live, request)
+        const result = yield* this.client.prompt(live.acpSessionId, rendered.blocks, request.onUpdate, request.signal)
+        return { result, mode: "throwaway" as const, acpSessionId: live.acpSessionId, sent: rendered.blocks, warnings: rendered.warnings }
+      }).pipe(Effect.ensuring(this.close(live.acpSessionId)))
+    })
   }
 
-  private async throwaway(request: RunRequest): Promise<RunOutcome> {
-    const live = await this.create(false)
-    const rendered = flattenContent(request.prompt)
-    try {
-      await this.applyConfig(live, request)
-      const result = await this.client.prompt(live.acpSessionId, rendered.blocks, request.onUpdate, request.signal)
-      return { result, mode: "throwaway", acpSessionId: live.acpSessionId, sent: rendered.blocks, warnings: rendered.warnings }
-    } finally {
-      await this.close(live.acpSessionId)
-    }
-  }
-
-  private async create(primary: boolean, initialMode?: string, seed?: Pick<RunRequest, "modelId" | "thoughtLevel">): Promise<Live> {
-    // ACP v1: when the agent advertises `sessionCapabilities.options`, the initial model/thinking/mode go in
-    // the `session/new` payload itself instead of follow-up `session/set_config_option` calls.
-    const configOptions = this.initialConfigOptions(primary, initialMode, seed)
-    const setup = await this.client.request<SessionSetup>("session/new", { cwd: this.options.cwd, mcpServers: this.options.mcpServers ?? [], configOptions })
-    this.client.noteSessionSetup(setup.sessionId, setup)
-    // Never let catalog bookkeeping break a request, and skip helper sessions.
-    if (primary) {
-      try {
-        this.options.onChatSession?.()
-      } catch (error) {
-        this.options.debug?.("onChatSession failed", String(error))
+  private create(primary: boolean, initialMode?: string, seed?: Pick<RunRequest, "modelId" | "thoughtLevel">): Effect.Effect<Live, Error> {
+    return Effect.gen({ self: this }, function* () {
+      // ACP v1: when the agent advertises `sessionCapabilities.options`, the initial model/thinking/mode go in
+      // the `session/new` payload itself instead of follow-up `session/set_config_option` calls.
+      const configOptions = this.initialConfigOptions(primary, initialMode, seed)
+      const setup = yield* this.client.request<SessionSetup>("session/new", { cwd: this.options.cwd, mcpServers: this.options.mcpServers ?? [], configOptions })
+      this.client.noteSessionSetup(setup.sessionId, setup)
+      // Never let catalog bookkeeping break a request, and skip helper sessions.
+      if (primary) {
+        try {
+          this.options.onChatSession?.()
+        } catch (error) {
+          this.options.debug?.("onChatSession failed", String(error))
+        }
       }
-    }
-    const live: Live = {
-      acpSessionId: setup.sessionId,
-      generation: this.client.generation,
-      // What a new conversation starts with, so an unchanged choice costs no round trip.
-      model: setup.configOptions?.find((option) => option.id === MODEL_CONFIG_ID)?.currentValue,
-      level: thinkingOf(setup.configOptions)?.default,
-      mode: modeOf(setup.configOptions) ?? setup.modes?.currentModeId,
-    }
-    const targetMode = initialMode ?? this.options.mode
-    if (primary && targetMode && live.mode !== targetMode) {
-      try {
-        await this.applyMode(live, targetMode)
-      } catch (error) {
-        this.options.debug?.("mode option not applied", String(error))
+      const live: Live = {
+        acpSessionId: setup.sessionId,
+        generation: this.client.generation,
+        // What a new conversation starts with, so an unchanged choice costs no round trip.
+        model: setup.configOptions?.find((option) => option.id === MODEL_CONFIG_ID)?.currentValue,
+        level: thinkingOf(setup.configOptions)?.default,
+        mode: modeOf(setup.configOptions) ?? setup.modes?.currentModeId,
       }
-    }
-    return live
+      const targetMode = initialMode ?? this.options.mode
+      if (primary && targetMode && live.mode !== targetMode) {
+        yield* this.applyMode(live, targetMode).pipe(
+          Effect.catch((error: Error) =>
+            Effect.sync(() => this.options.debug?.("mode option not applied", String(error))),
+          ),
+        )
+      }
+      return live
+    })
   }
 
   /**
@@ -534,17 +571,22 @@ export class VibeSessions {
    * Switches the approval mode with the standard `session/set_mode` (vibe-acp 3.2.1+). Older builds answer
    * `-32601`, and the mode falls back to a `session/set_config_option` on the `mode` id.
    */
-  private async applyMode(live: Live, mode: string) {
-    try {
-      await this.client.setSessionMode(live.acpSessionId, mode)
-      live.mode = mode
-      return
-    } catch (error) {
-      if (!(error instanceof AcpRpcError) || error.code !== -32601) throw error
-    }
-    const configured = await this.setConfig(live, MODE_CONFIG_ID, mode)
-    this.syncLive(live, configured)
-    if (live.mode !== mode) live.mode = mode
+  private applyMode(live: Live, mode: string): Effect.Effect<void, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const standard = yield* this.client.setSessionMode(live.acpSessionId, mode).pipe(
+        Effect.as(true),
+        Effect.catch((error: Error) =>
+          error instanceof AcpRpcError && error.code === -32601 ? Effect.succeed(false) : Effect.fail(error),
+        ),
+      )
+      if (standard) {
+        live.mode = mode
+        return yield* Effect.void
+      }
+      const configured = yield* this.setConfig(live, MODE_CONFIG_ID, mode)
+      this.syncLive(live, configured)
+      if (live.mode !== mode) live.mode = mode
+    })
   }
 
   /**
@@ -554,40 +596,46 @@ export class VibeSessions {
    * `-31011` (the conversation's lease is held by another live process — a second OpenCode instance working on
    * the same session) is reported as `"busy"`: recoverable, but only by starting a fresh conversation.
    */
-  private async reattach(sessionID: string, record: SessionRecord): Promise<"ok" | "missing" | "busy"> {
-    let setup: Partial<SessionSetup> | undefined
-    try {
+  private reattach(sessionID: string, record: SessionRecord): Effect.Effect<"ok" | "missing" | "busy", Error> {
+    return Effect.gen({ self: this }, function* () {
       // vibe-acp 3.2.2 answers with the resumed modes/configOptions; older builds answer `{}`.
-      setup = await this.client.request<Partial<SessionSetup>>("session/resume", {
-        sessionId: record.acpSessionId,
-        cwd: this.options.cwd,
-        mcpServers: this.options.mcpServers ?? [],
-      })
-    } catch (error) {
-      if (sessionNotFound(error) || sessionEnded(error)) return "missing"
-      if (sessionOpenElsewhere(error)) return "busy"
-      throw this.unverified("resume failed", error)
-    }
-    if (setup?.configOptions || setup?.modes) this.client.noteSessionSetup(record.acpSessionId, setup)
-    const live: Live = {
-      acpSessionId: record.acpSessionId,
-      generation: this.client.generation,
-      // 3.2.2 resume reports the live state, so no redundant set_config_option is needed; older builds return
-      // nothing here and the next turn re-applies model, level and mode as before.
-      model: setup?.configOptions?.find((option) => option.id === MODEL_CONFIG_ID)?.currentValue,
-      level: thinkingOf(setup?.configOptions)?.default,
-      mode: modeOf(setup?.configOptions) ?? setup?.modes?.currentModeId,
-    }
-    this.live.set(sessionID, live)
-    const desiredMode = this.options.resolveInitialMode?.(sessionID) ?? this.options.mode
-    if (desiredMode && live.mode !== desiredMode) {
-      try {
-        await this.applyMode(live, desiredMode)
-      } catch (error) {
-        this.options.debug?.("mode option not applied after resume", String(error))
+      const resumed = yield* this.client
+        .request<Partial<SessionSetup>>("session/resume", {
+          sessionId: record.acpSessionId,
+          cwd: this.options.cwd,
+          mcpServers: this.options.mcpServers ?? [],
+        })
+        .pipe(
+          Effect.map((setup) => ({ status: "ok" as const, setup })),
+          Effect.catch((error: Error): Effect.Effect<{ status: "missing" } | { status: "busy" }, Error> => {
+            if (sessionNotFound(error) || sessionEnded(error)) return Effect.succeed({ status: "missing" as const })
+            if (sessionOpenElsewhere(error)) return Effect.succeed({ status: "busy" as const })
+            return Effect.fail(this.unverified("resume failed", error))
+          }),
+        )
+      if (resumed.status !== "ok") return resumed.status
+      const setup = resumed.setup
+      if (setup?.configOptions || setup?.modes) this.client.noteSessionSetup(record.acpSessionId, setup)
+      const live: Live = {
+        acpSessionId: record.acpSessionId,
+        generation: this.client.generation,
+        // 3.2.2 resume reports the live state, so no redundant set_config_option is needed; older builds return
+        // nothing here and the next turn re-applies model, level and mode as before.
+        model: setup?.configOptions?.find((option) => option.id === MODEL_CONFIG_ID)?.currentValue,
+        level: thinkingOf(setup?.configOptions)?.default,
+        mode: modeOf(setup?.configOptions) ?? setup?.modes?.currentModeId,
       }
-    }
-    return "ok"
+      this.live.set(sessionID, live)
+      const desiredMode = this.options.resolveInitialMode?.(sessionID) ?? this.options.mode
+      if (desiredMode && live.mode !== desiredMode) {
+        yield* this.applyMode(live, desiredMode).pipe(
+          Effect.catch((error: Error) =>
+            Effect.sync(() => this.options.debug?.("mode option not applied after resume", String(error))),
+          ),
+        )
+      }
+      return "ok"
+    })
   }
 
   private unverified(what: string, cause: unknown) {
@@ -601,31 +649,40 @@ export class VibeSessions {
    * differ from what the live conversation has. With no level selected the model's own default is applied
    * explicitly: a conversation that ran on "low" must not stay on "low".
    */
-  private async applyConfig(live: Live, request: Pick<RunRequest, "modelId" | "thoughtLevel">) {
-    if (live.model !== request.modelId) {
-      const configured = await this.setConfig(live, MODEL_CONFIG_ID, request.modelId)
-      live.model = request.modelId
-      // The new model brings its own level.
-      live.level = undefined
-      // Switching model can reset the session mode (`mistral-medium-latest` does), so repair it when it moved.
-      const now = modeOf(configured)
-      const previousMode = live.mode
-      if (previousMode && now && now !== previousMode) await this.setConfig(live, MODE_CONFIG_ID, previousMode)
-      else if (!previousMode && now) live.mode = now
-    }
-    const thinking = this.options.catalog?.(request.modelId)?.thinking
-    if (!thinking) return
-    const wanted = request.thoughtLevel ?? thinking.default
-    if (live.level === wanted) return
-    try {
-      await this.setConfig(live, THINKING_CONFIG_ID, wanted)
-      live.level = wanted
-    } catch (error) {
-      // Vibe refused this level (the catalog may be stale). The turn is still worth running on whatever level is active.
-      if (!(error instanceof AcpRpcError)) throw error
-      this.options.debug?.("thinking level rejected", { level: wanted, error: String(error) })
-      live.level = undefined
-    }
+  private applyConfig(live: Live, request: Pick<RunRequest, "modelId" | "thoughtLevel">): Effect.Effect<void, Error> {
+    return Effect.gen({ self: this }, function* () {
+      if (live.model !== request.modelId) {
+        const configured = yield* this.setConfig(live, MODEL_CONFIG_ID, request.modelId)
+        live.model = request.modelId
+        // The new model brings its own level.
+        live.level = undefined
+        // Switching model can reset the session mode (`mistral-medium-latest` does), so repair it when it moved.
+        const now = modeOf(configured)
+        const previousMode = live.mode
+        if (previousMode && now && now !== previousMode) {
+          yield* this.setConfig(live, MODE_CONFIG_ID, previousMode)
+        } else if (!previousMode && now) {
+          live.mode = now
+        }
+      }
+      const thinking = this.options.catalog?.(request.modelId)?.thinking
+      if (!thinking) return yield* Effect.void
+      const wanted = request.thoughtLevel ?? thinking.default
+      if (live.level === wanted) return yield* Effect.void
+      yield* this.setConfig(live, THINKING_CONFIG_ID, wanted).pipe(
+        Effect.map(() => {
+          live.level = wanted
+        }),
+        Effect.catch((error: Error) => {
+          // Vibe refused this level (the catalog may be stale). The turn is still worth running on whatever level is active.
+          if (!(error instanceof AcpRpcError)) return Effect.fail(error)
+          return Effect.sync(() => {
+            this.options.debug?.("thinking level rejected", { level: wanted, error: String(error) })
+            live.level = undefined
+          })
+        }),
+      )
+    })
   }
 
   /** Applies a `config_option_update` to the live session state (3.2.2). */
@@ -640,21 +697,30 @@ export class VibeSessions {
   }
 
   /** `session/set_config_option` echoes the whole option list, which is where a mode change becomes visible. */
-  private async setConfig(target: Pick<Live, "acpSessionId">, configId: string, value: string) {
-    const configured = await this.client.request<{ configOptions?: ConfigOption[] }>("session/set_config_option", {
-      sessionId: target.acpSessionId,
-      configId,
-      value,
+  private setConfig(
+    target: Pick<Live, "acpSessionId">,
+    configId: string,
+    value: string,
+  ): Effect.Effect<ConfigOption[] | undefined, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const configured = yield* this.client.request<{ configOptions?: ConfigOption[] }>("session/set_config_option", {
+        sessionId: target.acpSessionId,
+        configId,
+        value,
+      })
+      return configured?.configOptions
     })
-    return configured?.configOptions
   }
 
-  private async close(acpSessionId: string) {
-    try {
-      if (this.client.running) await this.client.request("session/close", { sessionId: acpSessionId })
-    } catch (error) {
-      this.options.debug?.("close failed", String(error))
-    }
+  private close(acpSessionId: string): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      if (!this.client.running) return yield* Effect.void
+      yield* this.client.request("session/close", { sessionId: acpSessionId }).pipe(
+        Effect.catch((error: Error) =>
+          Effect.sync(() => this.options.debug?.("close failed", String(error))),
+        ),
+      )
+    })
   }
 
   private schedule(sessionID: string) {
@@ -664,7 +730,7 @@ export class VibeSessions {
     clearTimeout(live.timer)
     live.timer = setTimeout(() => {
       this.live.delete(sessionID)
-      void this.serialized(sessionID, () => this.close(live.acpSessionId))
+      Effect.runFork(this.serialized(sessionID, () => this.close(live.acpSessionId)))
     }, idle)
     live.timer.unref?.()
   }
@@ -674,24 +740,29 @@ export class VibeSessions {
     if (live) clearTimeout(live.timer)
   }
 
-  private async load(sessionID: string): Promise<SessionRecord | undefined> {
-    const value = await this.store.get(STORAGE_PREFIX + sessionID)
-    return isRecord(value) ? value : undefined
+  private load(sessionID: string): Effect.Effect<SessionRecord | undefined, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const value = yield* this.store.get(STORAGE_PREFIX + sessionID)
+      return isRecord(value) ? value : undefined
+    })
   }
 
-  private save(sessionID: string, record: SessionRecord) {
+  private save(sessionID: string, record: SessionRecord): Effect.Effect<void, Error> {
     return this.store.set(STORAGE_PREFIX + sessionID, record)
   }
 
-  private serialized<T>(key: string, task: () => Promise<T>): Promise<T> {
+  private serialized<T>(key: string, task: () => Effect.Effect<T, Error>): Effect.Effect<T, Error> {
     const previous = this.locks.get(key) ?? Promise.resolve()
-    const next = previous.then(task, task)
+    const next = previous.then(
+      () => Effect.runPromise(task()),
+      () => Effect.runPromise(task()),
+    )
     const tail = next.catch(() => {})
     this.locks.set(key, tail)
     void tail.then(() => {
       if (this.locks.get(key) === tail) this.locks.delete(key)
     })
-    return next
+    return Effect.tryPromise({ try: () => next, catch: (error: unknown) => error as Error })
   }
 }
 

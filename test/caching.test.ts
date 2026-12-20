@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "vitest"
 import { setTimeout as sleep } from "node:timers/promises"
+import { Effect } from "effect"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createCatalog, discoverOnce, readCatalog, serializeCatalog } from "../src/catalog"
@@ -48,7 +49,7 @@ describe("catalog.v2 persistence & cache lifecycle", () => {
         { id: "m1", name: "M1", context: 150_000 },
         { id: "m2", name: "M2", context: 100_000 },
       ],
-      async (next) => void persisted.push(next),
+      (next) => Effect.sync(() => void persisted.push(next)),
     )
 
     // Non-authoritative update that drops m2 is rejected.
@@ -75,11 +76,12 @@ describe("catalog.v2 persistence & cache lifecycle", () => {
     let shouldFail = true
     const applied: CatalogModel[][] = []
     const trigger = discoverOnce(
-      async () => {
-        calls++
-        if (shouldFail) throw new Error("probe failed")
-        return [{ id: "m1", name: "M1" }]
-      },
+      () =>
+        Effect.suspend(() => {
+          calls++
+          if (shouldFail) return Effect.fail(new Error("probe failed"))
+          return Effect.succeed([{ id: "m1", name: "M1" }])
+        }),
       (models) => applied.push(models),
     )
 

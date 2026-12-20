@@ -1,3 +1,4 @@
+import { Effect } from "effect"
 import type { CatalogModel } from "./models"
 import { VibeRetryableError, type RunOutcome, type RunRequest } from "./sessions"
 
@@ -12,11 +13,11 @@ import { VibeRetryableError, type RunOutcome, type RunRequest } from "./sessions
  * backwards compatible, or change `REGISTRY` below.
  */
 export interface Runtime {
-  run(request: RunRequest): Promise<RunOutcome>
+  run(request: RunRequest): Effect.Effect<RunOutcome, Error>
   model(modelId: string): CatalogModel | undefined
   /** Records the context window Vibe reported for a model so the provider can show it. */
   learn(modelId: string, context: number): void
-  dispose(): Promise<void>
+  dispose(): Effect.Effect<void>
   disposed(): boolean
 }
 
@@ -39,11 +40,14 @@ export const runtimeKey = (pluginID: string, directory: string) => `${pluginID}:
 export function install(key: string, runtime: Runtime) {
   const previous = registry().get(key)
   registry().set(key, runtime)
-  if (previous && previous !== runtime) void previous.dispose().catch(() => {})
-  return async () => {
-    if (registry().get(key) === runtime) registry().delete(key)
-    await runtime.dispose()
+  if (previous && previous !== runtime) {
+    Effect.runFork(Effect.suspend(() => previous.dispose()).pipe(Effect.catchCause(() => Effect.void)))
   }
+  return () =>
+    Effect.gen(function* () {
+      if (registry().get(key) === runtime) registry().delete(key)
+      yield* runtime.dispose()
+    })
 }
 
 /** The live runtime, or an error that says what to do. */

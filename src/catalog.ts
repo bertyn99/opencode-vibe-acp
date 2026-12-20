@@ -1,3 +1,4 @@
+import { Cause, Effect } from "effect"
 import type { CatalogModel, Thinking } from "./models"
 
 type Debug = (message: string, data?: unknown) => void
@@ -13,11 +14,21 @@ const withoutStale = (model: CatalogModel): CatalogModel => {
  * The model list shown in OpenCode. `update` is fire-and-forget (it runs next to a chat request): a failure to
  * persist or reload is logged, never thrown, and the in-memory list is only replaced when it actually changed.
  */
-export function createCatalog(initial: CatalogModel[], persist: (next: CatalogModel[]) => Promise<void>, debug?: Debug) {
+export function createCatalog(
+  initial: CatalogModel[],
+  persist: (next: CatalogModel[]) => Effect.Effect<void, unknown>,
+  debug?: Debug,
+) {
   let models = initial
   const apply = (next: CatalogModel[]) => {
     models = next
-    persist(models).catch((error) => debug?.("catalog refresh failed", String(error)))
+    Effect.runFork(
+      persist(models).pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() => debug?.("catalog refresh failed", String(Cause.squash(cause)))),
+        ),
+      ),
+    )
   }
   return {
     current: () => models,
@@ -64,20 +75,28 @@ export function createCatalog(initial: CatalogModel[], persist: (next: CatalogMo
  * Runs the (prompt-free) model probe once per plugin lifetime, the first time a chat conversation is created, and
  * feeds the result to `apply`. A failed probe is logged and tried again at the next chat conversation.
  */
-export function discoverOnce(run: () => Promise<CatalogModel[] | undefined>, apply: (models: CatalogModel[]) => void, debug?: Debug) {
+export function discoverOnce(
+  run: () => Effect.Effect<CatalogModel[] | undefined, unknown>,
+  apply: (models: CatalogModel[]) => void,
+  debug?: Debug,
+) {
   let state: "idle" | "running" | "done" = "idle"
   return () => {
     if (state !== "idle") return
     state = "running"
-    run().then(
-      (models) => {
+    Effect.runFork(
+      Effect.gen(function* () {
+        const models = yield* run()
         if (models && models.length > 0) apply(models)
         state = "done"
-      },
-      (error) => {
-        debug?.("model discovery failed", String(error))
-        state = "idle"
-      },
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() => {
+            debug?.("model discovery failed", String(Cause.squash(cause)))
+            state = "idle"
+          }),
+        ),
+      ),
     )
   }
 }

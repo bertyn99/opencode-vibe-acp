@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process"
-import type { ToolCallUpdate } from "../acp/types"
+import { Effect } from "effect"
+import { asError, type ToolCallUpdate } from "../acp/types"
 
 /** A Vibe background process (tools.process) as seen through ACP tool calls. */
 export interface TrackedProcess {
@@ -94,92 +95,95 @@ export class ProcessTracker {
    * Best-effort OS kill of a tracked process. `selector` is a 1-based list index, a process id
    * (prefix), or a command substring. Returns a human-readable report; never throws.
    */
-  async kill(sessionID: string, selector: string): Promise<string> {
-    const tracked = this.list(sessionID)
-    const target = selectProcess(tracked, selector)
-    if (!target) {
-      return tracked.length === 0
-        ? "no vibe background processes tracked for this session"
-        : `no tracked process matches "${selector}" — usage: /vibe-process-kill <${tracked.map((_, i) => i + 1).join("|")}|id|command>`
-    }
-    if (target.status !== "running" && target.status !== "unknown") {
-      return `process already ${target.status}: \`${target.command}\``
-    }
-    if (this.platform === "win32") {
-      return "best-effort kill is not supported on Windows — ask Vibe to stop the process (process.stop)"
-    }
-    const root = this.options.childPid()
-    if (!root) return "vibe-acp is not running, so there is no process tree to search"
-
-    let rows: ProcessRow[]
-    try {
-      rows = await this.listProcesses()
-    } catch (error) {
-      return `could not list OS processes: ${error instanceof Error ? error.message : String(error)}`
-    }
-    const needle = normalize(target.command)
-    if (needle.length < 3) return `command too short to match safely: \`${target.command}\``
-
-    // Descendants of the vibe-acp child only — never the child itself, never unrelated processes.
-    const children = new Map<number, ProcessRow[]>()
-    for (const row of rows) {
-      const list = children.get(row.ppid) ?? []
-      list.push(row)
-      children.set(row.ppid, list)
-    }
-    const descendants: ProcessRow[] = []
-    const queue = [...(children.get(root) ?? [])]
-    while (queue.length > 0) {
-      const row = queue.shift()!
-      descendants.push(row)
-      queue.push(...(children.get(row.pid) ?? []))
-    }
-    const matches = descendants.filter((row) => normalize(row.args).includes(needle))
-    if (matches.length === 0) {
-      return `no running OS process below vibe-acp matches \`${target.command}\` — it may have exited on its own (ask Vibe: process.output)`
-    }
-    // The shallowest match is the shell wrapper vibe-acp spawned; signal its whole subtree so the
-    // server grandchildren get the signal directly too (no process-group kill: a shared group could
-    // take vibe-acp or this host down with it).
-    const depth = new Map<number, number>()
-    const walk = (pid: number, d: number): void => {
-      depth.set(pid, d)
-      for (const child of children.get(pid) ?? []) walk(child.pid, d + 1)
-    }
-    walk(root, 0)
-    matches.sort((a, b) => (depth.get(a.pid) ?? 0) - (depth.get(b.pid) ?? 0))
-    const top = matches[0]!
-    const subtree = new Set<number>([top.pid])
-    const collect = (pid: number): void => {
-      for (const child of children.get(pid) ?? []) {
-        subtree.add(child.pid)
-        collect(child.pid)
+  kill(sessionID: string, selector: string): Effect.Effect<string> {
+    return Effect.gen({ self: this }, function* () {
+      const tracked = this.list(sessionID)
+      const target = selectProcess(tracked, selector)
+      if (!target) {
+        return tracked.length === 0
+          ? "no vibe background processes tracked for this session"
+          : `no tracked process matches "${selector}" — usage: /vibe-process-kill <${tracked.map((_, i) => i + 1).join("|")}|id|command>`
       }
-    }
-    collect(top.pid)
+      if (target.status !== "running" && target.status !== "unknown") {
+        return `process already ${target.status}: \`${target.command}\``
+      }
+      if (this.platform === "win32") {
+        return "best-effort kill is not supported on Windows — ask Vibe to stop the process (process.stop)"
+      }
+      const root = this.options.childPid()
+      if (!root) return "vibe-acp is not running, so there is no process tree to search"
 
-    const signaled = [...subtree]
-    for (const pid of signaled) {
-      try {
-        this.signal(pid, "SIGTERM")
-      } catch {}
-    }
-    const timer = setTimeout(() => {
-      this.timers.delete(timer)
+      const rows = yield* Effect.tryPromise({
+        try: () => this.listProcesses(),
+        catch: asError,
+      }).pipe(
+        Effect.catch((error: Error) => Effect.succeed(`could not list OS processes: ${error.message}`)),
+      )
+      if (typeof rows === "string") return rows
+      const needle = normalize(target.command)
+      if (needle.length < 3) return `command too short to match safely: \`${target.command}\``
+
+      // Descendants of the vibe-acp child only — never the child itself, never unrelated processes.
+      const children = new Map<number, ProcessRow[]>()
+      for (const row of rows) {
+        const list = children.get(row.ppid) ?? []
+        list.push(row)
+        children.set(row.ppid, list)
+      }
+      const descendants: ProcessRow[] = []
+      const queue = [...(children.get(root) ?? [])]
+      while (queue.length > 0) {
+        const row = queue.shift()!
+        descendants.push(row)
+        queue.push(...(children.get(row.pid) ?? []))
+      }
+      const matches = descendants.filter((row) => normalize(row.args).includes(needle))
+      if (matches.length === 0) {
+        return `no running OS process below vibe-acp matches \`${target.command}\` — it may have exited on its own (ask Vibe: process.output)`
+      }
+      // The shallowest match is the shell wrapper vibe-acp spawned; signal its whole subtree so the
+      // server grandchildren get the signal directly too (no process-group kill: a shared group could
+      // take vibe-acp or this host down with it).
+      const depth = new Map<number, number>()
+      const walk = (pid: number, d: number): void => {
+        depth.set(pid, d)
+        for (const child of children.get(pid) ?? []) walk(child.pid, d + 1)
+      }
+      walk(root, 0)
+      matches.sort((a, b) => (depth.get(a.pid) ?? 0) - (depth.get(b.pid) ?? 0))
+      const top = matches[0]!
+      const subtree = new Set<number>([top.pid])
+      const collect = (pid: number): void => {
+        for (const child of children.get(pid) ?? []) {
+          subtree.add(child.pid)
+          collect(child.pid)
+        }
+      }
+      collect(top.pid)
+
+      const signaled = [...subtree]
       for (const pid of signaled) {
         try {
-          this.signal(pid, 0)
-          this.signal(pid, "SIGKILL")
+          this.signal(pid, "SIGTERM")
         } catch {}
       }
-    }, KILL_GRACE_MS)
-    timer.unref?.()
-    this.timers.add(timer)
+      const timer = setTimeout(() => {
+        this.timers.delete(timer)
+        for (const pid of signaled) {
+          try {
+            this.signal(pid, 0)
+            this.signal(pid, "SIGKILL")
+          } catch {}
+        }
+      }, KILL_GRACE_MS)
+      timer.unref?.()
+      this.timers.add(timer)
 
-    target.status = "stopped"
-    const note = `killed OS pid(s) ${signaled.join(", ")} (matched \`${top.args.slice(0, 120)}\`)`
-    this.options.notify(sessionID, `[vibe process] stopped by /vibe-process-kill: \`${target.command}\` — ${note}`)
-    return `sent SIGTERM to ${signaled.length} process(es) below vibe-acp for \`${target.command}\` (pids ${signaled.join(", ")}); SIGKILL follows after ${KILL_GRACE_MS / 1000}s if any survive. Vibe's own process table still shows it until the model polls process.output.`
+      target.status = "stopped"
+      const note = `killed OS pid(s) ${signaled.join(", ")} (matched \`${top.args.slice(0, 120)}\`)`
+      this.options.notify(sessionID, `[vibe process] stopped by /vibe-process-kill: \`${target.command}\` — ${note}`)
+      return `sent SIGTERM to ${signaled.length} process(es) below vibe-acp for \`${target.command}\` (pids ${signaled.join(", ")}); SIGKILL follows after ${KILL_GRACE_MS / 1000}s if any survive. Vibe's own process table still shows it until the model polls process.output.`
+    })
   }
 
   dispose() {

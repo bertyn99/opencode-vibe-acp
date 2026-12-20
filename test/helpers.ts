@@ -1,4 +1,5 @@
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { Effect } from "effect"
 import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -83,11 +84,17 @@ export function memoryStore() {
   const data = new Map<string, unknown>()
   return {
     data,
-    get: async (key: string) => data.get(key),
-    set: async (key: string, value: SessionRecord) => void data.set(key, structuredClone(value)),
-    remove: async (key: string) => void data.delete(key),
+    get: (key: string) => Effect.succeed(data.get(key)),
+    set: (key: string, value: SessionRecord) => Effect.sync(() => void data.set(key, structuredClone(value))),
+    remove: (key: string) => Effect.sync(() => void data.delete(key)),
   }
 }
+
+/** Runs an Effect to a Promise at the test boundary (vitest tests are async). Rejects with the squashed error. */
+export const runEffect = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect)
+
+/** Runs an Effect and captures its Exit, for tests that assert on failures. */
+export const runExit = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(Effect.exit(effect))
 
 export function harness(env: FakeEnv, store = memoryStore(), options: Partial<SessionsOptions> = {}) {
   const client = fakeClient(env)
@@ -96,11 +103,8 @@ export function harness(env: FakeEnv, store = memoryStore(), options: Partial<Se
   const model = (id = DEFAULT_MODEL) =>
     new VibeLanguageModel(id, {
       model: lookup,
-      run: async (request) => {
-        const outcome = await sessions.run(request)
-        outcomes.push(outcome)
-        return outcome
-      },
+      run: (request) =>
+        sessions.run(request).pipe(Effect.tap((outcome) => Effect.sync(() => void outcomes.push(outcome)))),
     })
   return {
     client,
@@ -110,7 +114,7 @@ export function harness(env: FakeEnv, store = memoryStore(), options: Partial<Se
     model,
     async close() {
       sessions.dispose()
-      await client.dispose()
+      await Effect.runPromise(client.dispose())
     },
   }
 }

@@ -1,3 +1,4 @@
+import { Effect } from "effect"
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
@@ -37,7 +38,7 @@ export const AGENT_HEADER = "x-opencode-vibe-acp-agent"
 export const SESSION_HEADER = "x-opencode-session-id"
 
 export interface ModelDependencies {
-  run: (request: RunRequest) => Promise<RunOutcome>
+  run: (request: RunRequest) => Effect.Effect<RunOutcome, Error>
   /** The catalog entry of a base model, used to check the requested thinking level. */
   model?: (modelId: string) => CatalogModel | undefined
   /** Records the context window Vibe reported in `usage_update.size`, so the catalog can show it. */
@@ -171,9 +172,10 @@ export class VibeLanguageModel implements LanguageModelV3 {
         }
         emit([{ type: "stream-start", warnings }, { type: "response-metadata", modelId: this.modelId }])
 
-        // `Promise.resolve().then` so that a dependency that throws instead of rejecting still ends the stream cleanly.
-        task = Promise.resolve()
-          .then(() =>
+        // `Effect.suspend` so that a dependency that throws instead of returning an Effect still ends the
+        // stream cleanly (runPromise rejects with the squashed cause, like the old promise chain).
+        task = Effect.runPromise(
+          Effect.suspend(() =>
             this.dependencies.run({
               sessionID: headers[SESSION_HEADER],
               primary,
@@ -184,27 +186,27 @@ export class VibeLanguageModel implements LanguageModelV3 {
               signal,
               onUpdate: (update) => emit(converter.push(update)),
             }),
-          )
-          .then(
-            (outcome) => {
-              emit([
-                ...converter.close(),
-                finishPart(outcome.result, { conversationId: outcome.acpSessionId, mode: outcome.mode }),
-              ])
-              if (!cancelled) controller.close()
-            },
-            (error: unknown) => {
-              if (cancelled) return
-              emit(converter.close())
-              if (signal.aborted) {
-                // Stopped before Vibe took the prompt: end the step cleanly, like a cancelled prompt.
-                emit([finishPart({ stopReason: "cancelled" })])
-              } else {
-                emit([{ type: "error", error: friendlyError(error) }, finishPart({ stopReason: "error" })])
-              }
-              controller.close()
-            },
-          )
+          ),
+        ).then(
+          (outcome) => {
+            emit([
+              ...converter.close(),
+              finishPart(outcome.result, { conversationId: outcome.acpSessionId, mode: outcome.mode }),
+            ])
+            if (!cancelled) controller.close()
+          },
+          (error: unknown) => {
+            if (cancelled) return
+            emit(converter.close())
+            if (signal.aborted) {
+              // Stopped before Vibe took the prompt: end the step cleanly, like a cancelled prompt.
+              emit([finishPart({ stopReason: "cancelled" })])
+            } else {
+              emit([{ type: "error", error: friendlyError(error) }, finishPart({ stopReason: "error" })])
+            }
+            controller.close()
+          },
+        )
       },
       cancel: () => {
         cancelled = true

@@ -316,10 +316,15 @@ export class FakeOpenCode {
         },
       },
       permission: {
+        // tryPromise, not promise: the real host types assert as Effect<void, Tool.Error> — a denial is a
+        // typed error, not a defect (Effect.promise would die() on rejection and skip typed catch paths).
         assert: (input: Record<string, unknown>) =>
-          Effect.promise(async () => {
-            this.permissionCalls.push(input)
-            await this.permissionHandler(input)
+          Effect.tryPromise({
+            try: async () => {
+              this.permissionCalls.push(input)
+              await this.permissionHandler(input)
+            },
+            catch: (error) => error as Error,
           }),
       },
     } as unknown as Ctx
@@ -433,7 +438,7 @@ export class FakeOpenCode {
     }
     this.subscribers.clear()
     await Promise.all(this.cleanups.splice(0).map((cleanup) => cleanup().catch(() => {})))
-    await Promise.all(this.clients.map((client) => client.dispose()))
+    await Promise.all(this.clients.map((client) => Effect.runPromise(client.dispose())))
     if (this.ownedProbeHome) rmSync(this.ownedProbeHome, { recursive: true, force: true })
   }
 }

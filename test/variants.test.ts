@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "vitest"
+import { Effect } from "effect"
 import { setTimeout as sleep } from "node:timers/promises"
 import { createCatalog, discoverOnce, readCatalog, serializeCatalog } from "../src/catalog"
 import { resolveLevel } from "../src/model"
@@ -14,6 +15,7 @@ import {
   methods,
   primaryHeaders,
   run,
+  runEffect,
   setControl,
   user,
   variant,
@@ -252,8 +254,8 @@ describe("catalog discovery (no prompts)", () => {
   test("probeCatalog reads every base model's levels and default from the scratch session and closes it", async () => {
     const env = fakeEnv()
     const client = fakeClient(env)
-    open.push({ close: () => client.dispose() })
-    const models = await probeCatalog(client, "C:\\work")
+    open.push({ close: () => runEffect(client.dispose()) })
+    const models = await runEffect(probeCatalog(client, "C:\\work"))
     expect(models).toEqual(FAKE_CATALOG)
     expect(methods(env, "session/prompt")).toHaveLength(0)
     expect(methods(env, "session/new")).toHaveLength(1)
@@ -282,7 +284,7 @@ describe("catalog discovery (no prompts)", () => {
 
   test("a refreshed catalog changes the variants OpenCode shows, and is persisted in the versioned layout", async () => {
     const saved: unknown[] = []
-    const catalog = createCatalog([...DEFAULT_CATALOG], async (next) => void saved.push(serializeCatalog(next)))
+    const catalog = createCatalog([...DEFAULT_CATALOG], (next) => Effect.sync(() => void saved.push(serializeCatalog(next))))
     const discovered: CatalogModel[] = [
       ...DEFAULT_CATALOG.map((model) =>
         model.id === "mistral-medium-latest"
@@ -320,7 +322,7 @@ describe("catalog discovery (no prompts)", () => {
         { id: "c", name: "C" },
         { id: "d", name: "D" },
       ],
-      async (next) => void saved.push(serializeCatalog(next)),
+      (next) => Effect.sync(() => void saved.push(serializeCatalog(next))),
       (message) => logs.push(message),
     )
     // A probe run against an empty/reduced home reports only a subset; that must not replace the full list.
@@ -380,11 +382,12 @@ describe("catalog discovery (no prompts)", () => {
     const logs: string[] = []
     let calls = 0
     const trigger = discoverOnce(
-      async () => {
-        calls++
-        if (calls === 1) throw new Error("vibe not ready")
-        return [{ id: "a", name: "A" }]
-      },
+      () =>
+        Effect.gen(function* () {
+          calls++
+          if (calls === 1) return yield* Effect.fail(new Error("vibe not ready"))
+          return [{ id: "a", name: "A" }]
+        }),
       (models) => applied.push(models.length),
       (message) => logs.push(message),
     )

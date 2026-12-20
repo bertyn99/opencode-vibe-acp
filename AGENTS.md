@@ -36,6 +36,23 @@ completely, and follow the links in the file when required.
 If you need to learn more about particular Effect apis and concepts that the
 guide doesn't cover, search through the source code in `node_modules/effect/src`.
 
+Effect conventions used throughout `src/` (the whole codebase is Effect-native, not just the entry):
+
+- Classes keep their mutable state; operations return `Effect.Effect<A, Error>`. Method bodies use
+  `Effect.gen({ self: this }, function* () { ... })` (the 4.x thisArg form — `Effect.gen(this, fn)` does not exist)
+  with `yield*` instead of `await`. Never `await` an Effect: it is not thenable and awaiting it silently
+  yields the Effect object itself.
+- Errors are `Schema.TaggedError` subclasses (`AcpRpcError`, `AcpClientError` in `src/acp/types.ts`) — real
+  `Error` subclasses, so `instanceof` and `.message` keep working across boundaries. In pipe-form
+  `Effect.catch((error) => ...)`, always annotate the parameter type or the error type infers as `unknown`.
+  Use `Effect.catchCause` + `Cause.squash` when the old code caught everything including sync throws.
+- Boundaries stay promise-based where a host contract imposes it (AI SDK `LanguageModelV3`, vitest tests,
+  `runEffectPlugin`): cross with `Effect.runPromise` (tests use `runEffect`/`runExit` from `test/helpers.ts`).
+  Fire-and-forget work uses `Effect.runFork`; Node stdio/child-process callbacks are adapted with
+  `Effect.callback` / `Effect.runCallback`; manually-resolved promises become `Deferred`.
+- `effect` and `@opencode/plugin` are provided by the OpenCode host at runtime: keep them external
+  (dev/peer dependencies), never bundle them into `dist/`.
+
 ## Conventions
 
 - tsconfig uses `noUncheckedIndexedAccess` and `verbatimModuleSyntax`: index access needs non-null assertions, and type-only imports must use `import type`.

@@ -1,5 +1,6 @@
 // Regression tests for the independent review (C1-C3, M1-M7, minor items).
 import { afterEach, describe, expect, test } from "vitest"
+import { Effect } from "effect"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { AcpClient } from "../src/acp/client"
@@ -20,6 +21,7 @@ import {
   primaryHeaders,
   received,
   run,
+  runEffect,
   setControl,
   user,
 } from "./helpers"
@@ -201,11 +203,11 @@ describe("C3 and M5: process lifecycle", () => {
   test("dispose() during the crash backoff does not spawn an orphan", async () => {
     const env = fakeEnv()
     const client = fakeClient(env, { backoffMs: 400 })
-    open.push({ close: () => client.dispose() })
-    const { sessionId } = await client.request<{ sessionId: string }>("session/new", { cwd: "C:\\work", mcpServers: [] })
-    await client.prompt(sessionId, [{ type: "text", text: "script:crash" }], () => {}).catch(() => {})
-    const restarting = client.start().catch((error: Error) => error)
-    await client.dispose()
+    open.push({ close: () => runEffect(client.dispose()) })
+    const { sessionId } = await runEffect(client.request<{ sessionId: string }>("session/new", { cwd: "C:\\work", mcpServers: [] }))
+    await runEffect(client.prompt(sessionId, [{ type: "text", text: "script:crash" }], () => {})).catch(() => {})
+    const restarting = runEffect(client.start()).catch((error: Error) => error)
+    await runEffect(client.dispose())
     expect(String(await restarting)).toMatch(/disposed/)
     await sleep(600)
     expect(methods(env, "initialize")).toHaveLength(1)
@@ -218,9 +220,9 @@ describe("C3 and M5: process lifecycle", () => {
     const env = fakeEnv()
     setControl(env, { hangInit: true })
     const client = fakeClient(env, { startTimeoutMs: 30_000 })
-    const starting = client.start().catch((error: Error) => error)
+    const starting = runEffect(client.start()).catch((error: Error) => error)
     await sleep(150)
-    await client.dispose()
+    await runEffect(client.dispose())
     expect(String(await starting)).toBeTruthy()
     expect(client.running).toBe(false)
   })
@@ -229,20 +231,20 @@ describe("C3 and M5: process lifecycle", () => {
     const env = fakeEnv()
     setControl(env, { hangInit: true })
     const client = fakeClient(env, { startTimeoutMs: 200 })
-    open.push({ close: () => client.dispose() })
-    await expect(client.start()).rejects.toThrow(/vibe did not finish initializing/)
+    open.push({ close: () => runEffect(client.dispose()) })
+    await expect(runEffect(client.start())).rejects.toThrow(/vibe did not finish initializing/)
     expect(client.running).toBe(false)
     setControl(env, {})
-    await client.start()
+    await runEffect(client.start())
     expect(client.running).toBe(true)
   })
 
   test("stderr in a crash message is first line only and clamped", async () => {
     const env = fakeEnv()
     const client = fakeClient(env)
-    open.push({ close: () => client.dispose() })
-    const { sessionId } = await client.request<{ sessionId: string }>("session/new", { cwd: "C:\\work", mcpServers: [] })
-    const error = await client.prompt(sessionId, [{ type: "text", text: "script:crash-noisy" }], () => {}).catch((e: Error) => e)
+    open.push({ close: () => runEffect(client.dispose()) })
+    const { sessionId } = await runEffect(client.request<{ sessionId: string }>("session/new", { cwd: "C:\\work", mcpServers: [] }))
+    const error = await runEffect(client.prompt(sessionId, [{ type: "text", text: "script:crash-noisy" }], () => {})).catch((e: Error) => e)
     expect(String((error as Error).message)).toMatch(/exited unexpectedly \(code 3\)/)
     expect((error as Error).message.length).toBeLessThan(400)
     expect((error as Error).message).not.toContain("second line")
@@ -369,9 +371,9 @@ describe("M7: model catalog refresh", () => {
   test("a failing persist is logged, never thrown, and an unchanged list is not persisted", async () => {
     const logs: string[] = []
     let persisted = 0
-    const catalog = createCatalog([{ id: "a", name: "A" }], async () => {
+    const catalog = createCatalog([{ id: "a", name: "A" }], () => {
       persisted++
-      throw new Error("disk full")
+      return Effect.fail(new Error("disk full"))
     }, (message) => logs.push(message))
     catalog.update([{ id: "a", name: "A" }])
     expect(persisted).toBe(0)

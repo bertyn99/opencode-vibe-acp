@@ -3,6 +3,7 @@
 // failure. Each describe below pins, with the scripted fake agent, the bridge behavior behind
 // the same check ID, so a regression fails `bun test` instead of only the next audit.
 import { afterEach, describe, expect, test } from "vitest"
+import { Effect } from "effect"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { ElicitationCreateRequest, PromptUsage, ToolCallUpdate } from "../src/acp/types"
 import { AcpRpcError } from "../src/acp/types"
@@ -21,6 +22,7 @@ import {
   methods,
   primaryHeaders,
   run,
+  runEffect,
   setControl,
   system,
   types,
@@ -150,8 +152,8 @@ describe("F2: bridge failures surface as error+finish, never a swallowed or repl
     const cancelled: string[] = []
     const host: ElicitationHost = {
       form: {
-        create: async (input) => void created.push(input.id!),
-        cancel: async (input) => void cancelled.push(input.formID),
+        create: (input) => Effect.sync(() => void created.push(input.id!)),
+        cancel: (input) => Effect.sync(() => void cancelled.push(input.formID)),
       },
     }
     const bridge = new ElicitationBridge(host, () => "ses_1")
@@ -162,7 +164,7 @@ describe("F2: bridge failures surface as error+finish, never a swallowed or repl
       message: "Pick a framework",
       requestedSchema: { properties: { framework: { type: "string", title: "Framework" } }, required: ["framework"] },
     }
-    const pending = bridge.handle(request, controller.signal)
+    const pending = runEffect(bridge.handle(request, controller.signal))
     await new Promise((resolve) => setTimeout(resolve, 10))
     expect(created).toHaveLength(1)
     controller.abort()
@@ -216,7 +218,7 @@ describe("F5: a model switch re-applies the variant and repairs a reset mode", (
     const { model, sessions } = setup(env)
     const one = await run(model(), [user("script:config")])
     expect(one.text).toBe("cfg:zai-glm-5-3/max")
-    await sessions.setMode("ses_1", "auto-approve")
+    await runEffect(sessions.setMode("ses_1", "auto-approve"))
     expect(sessions.modeOfSession("ses_1")).toBe("auto-approve")
 
     const two = await run(model("mistral-large-4-0"), [user("script:config"), assistant(one.text), user("script:config")])
@@ -289,9 +291,9 @@ describe("F7: a raw error string never becomes the vibe conversation title", () 
     const env = fakeEnv()
     const { model, sessions } = setup(env)
     await run(model(), [user("hello")])
-    await sessions.rename("ses_1", "MCP server 'x' failed to connect: mcp_transport_failed")
+    await runEffect(sessions.rename("ses_1", "MCP server 'x' failed to connect: mcp_transport_failed"))
     expect(methods(env, "_session/set_title")).toHaveLength(0)
-    await sessions.rename("ses_1", "Real session title")
+    await runEffect(sessions.rename("ses_1", "Real session title"))
     const calls = methods(env, "_session/set_title")
     expect(calls).toHaveLength(1)
     expect(calls[0]!.params.title).toBe("Real session title")

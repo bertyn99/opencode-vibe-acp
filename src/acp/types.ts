@@ -1,6 +1,8 @@
 // Minimal subset of the Agent Client Protocol (https://agentclientprotocol.com) as spoken by `vibe-acp` 3.1.3.
 // Only fields this plugin reads are typed; everything else stays `unknown` and is ignored.
 
+import { Schema } from "effect"
+
 export type JsonObject = Record<string, unknown>
 
 export type ContentBlock =
@@ -405,15 +407,36 @@ export interface PermissionRequest {
   options?: PermissionOption[]
 }
 
-export class AcpRpcError extends Error {
-  constructor(
-    readonly code: number,
-    message: string,
-    readonly data?: unknown,
-  ) {
-    super(message)
-    this.name = "AcpRpcError"
+/** An error returned by the ACP peer. Kept as a real Error subclass for host serialization and instanceof checks. */
+export class AcpRpcError extends Schema.TaggedError<AcpRpcError>()("AcpRpcError", {
+  code: Schema.Number,
+  message: Schema.String,
+  data: Schema.optional(Schema.Unknown),
+}) {
+  constructor(code: number, message: string, data?: unknown) {
+    super({ code, message, data })
   }
+}
+
+/** A local transport or lifecycle failure, distinct from an ACP JSON-RPC error response. */
+export class AcpClientError extends Schema.TaggedError<AcpClientError>()("AcpClientError", {
+  message: Schema.String,
+  cause: Schema.optional(Schema.Unknown),
+}) {
+  constructor(message: string, cause?: unknown) {
+    super({ message, cause })
+  }
+}
+
+export const abortError = (): Error => {
+  const error = new Error("The operation was aborted")
+  error.name = "AbortError"
+  return error
+}
+
+export const asError = (cause: unknown): Error => {
+  if (cause instanceof Error) return cause
+  return new AcpClientError(typeof cause === "string" ? cause : String(cause), cause)
 }
 
 /** vibe-acp 3.2.1+ answers a refused API key or sign-in during a prompt with `auth_required` (-32000). */

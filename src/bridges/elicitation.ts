@@ -1,4 +1,5 @@
 import { Form } from "@opencode/schema/form"
+import { Cause, Effect } from "effect"
 import type { ElicitationCreateRequest, ElicitationProperty, ElicitationResponse } from "../acp/types"
 
 export interface ElicitationHost {
@@ -9,8 +10,8 @@ export interface ElicitationHost {
       title: string
       metadata?: Record<string, string>
       fields: readonly [Form.Field, ...Form.Field[]]
-    }): Promise<unknown>
-    cancel(input: { sessionID: string; formID: Form.ID; message?: string }): Promise<void>
+    }): Effect.Effect<unknown, unknown>
+    cancel(input: { sessionID: string; formID: Form.ID; message?: string }): Effect.Effect<void, unknown>
   }
 }
 
@@ -43,17 +44,17 @@ export class ElicitationBridge {
     private readonly debug?: (message: string, data?: unknown) => void,
   ) {}
 
-  async handle(request: ElicitationCreateRequest, signal: AbortSignal): Promise<ElicitationResponse> {
-    if (signal.aborted) return { action: "cancel" }
+  handle(request: ElicitationCreateRequest, signal: AbortSignal): Effect.Effect<ElicitationResponse, Error> {
+    if (signal.aborted) return Effect.succeed({ action: "cancel" })
     if (request.mode !== "form") {
       // url elicitation is not advertised yet (acp-audit A2); decline cleanly if an agent sends it anyway.
       this.debug?.("elicitation ignored: unsupported mode", { mode: request.mode })
-      return { action: "cancel" }
+      return Effect.succeed({ action: "cancel" })
     }
     const sessionID = this.opencodeSessionFor(request.sessionId)
     if (!sessionID) {
       this.debug?.("elicitation ignored: unknown session", { acpSessionId: request.sessionId })
-      return { action: "cancel" }
+      return Effect.succeed({ action: "cancel" })
     }
 
     const properties = request.requestedSchema?.properties ?? {}
@@ -64,7 +65,7 @@ export class ElicitationBridge {
         acpSessionId: request.sessionId,
         keys: Object.keys(properties),
       })
-      return { action: "cancel" }
+      return Effect.succeed({ action: "cancel" })
     }
     const nonEmptyFields = fields as [Form.Field, ...Form.Field[]]
 
@@ -77,7 +78,7 @@ export class ElicitationBridge {
       fields: fields.map((field) => `${field.key}:${field.type}`),
     })
 
-    return await new Promise<ElicitationResponse>((resolve) => {
+    return Effect.callback<ElicitationResponse, Error>((resume) => {
       const entry: PendingForm = {
         sessionID,
         formID,
@@ -89,13 +90,17 @@ export class ElicitationBridge {
           entry.settled = true
           signal.removeEventListener("abort", onAbort)
           this.pending.delete(formID)
-          resolve(response)
+          resume(Effect.succeed(response))
         },
       }
 
       const onAbort = () => {
         this.debug?.("form aborted", { formID, sessionID })
-        void this.host.form.cancel({ sessionID, formID, message: "Cancelled by Vibe" }).catch(() => {})
+        Effect.runFork(
+          this.host.form.cancel({ sessionID, formID, message: "Cancelled by Vibe" }).pipe(
+            Effect.catchCause(() => Effect.void),
+          ),
+        )
         entry.resolve({ action: "cancel" })
       }
 
@@ -103,21 +108,25 @@ export class ElicitationBridge {
       this.pending.set(formID, entry)
       signal.addEventListener("abort", onAbort, { once: true })
 
-      void this.host.form
-        .create({
-          sessionID,
-          id: formID,
-          title,
-          metadata: { kind: "question" },
-          fields: nonEmptyFields,
-        })
-        .then(
-          () => this.debug?.("form created", { formID, sessionID, title }),
-          (error) => {
-            this.debug?.("form.create failed", String(error))
-            entry.resolve({ action: "cancel" })
-          },
-        )
+      Effect.runFork(
+        this.host.form
+          .create({
+            sessionID,
+            id: formID,
+            title,
+            metadata: { kind: "question" },
+            fields: nonEmptyFields,
+          })
+          .pipe(
+            Effect.tap(() => Effect.sync(() => this.debug?.("form created", { formID, sessionID, title }))),
+            Effect.catchCause((cause) =>
+              Effect.sync(() => {
+                this.debug?.("form.create failed", String(Cause.squash(cause)))
+                entry.resolve({ action: "cancel" })
+              }),
+            ),
+          ),
+      )
     })
   }
 
@@ -143,7 +152,11 @@ export class ElicitationBridge {
 
   dispose() {
     for (const entry of [...this.pending.values()]) {
-      void this.host.form.cancel({ sessionID: entry.sessionID, formID: entry.formID, message: "Plugin disposed" }).catch(() => {})
+      Effect.runFork(
+        this.host.form.cancel({ sessionID: entry.sessionID, formID: entry.formID, message: "Plugin disposed" }).pipe(
+          Effect.catchCause(() => Effect.void),
+        ),
+      )
       entry.resolve({ action: "cancel" })
     }
   }

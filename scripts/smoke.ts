@@ -1,6 +1,7 @@
 // Live smoke test against the real `vibe` CLI. Uses 2 prompts on mistral-large-4-0.
 //   bun run scripts/smoke.ts
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { Effect } from "effect"
 import { AcpClient } from "../src/acp/client"
 import { VibeLanguageModel, KIND_HEADER, SESSION_HEADER } from "../src/model"
 import { VibeSessions, type RunOutcome } from "../src/sessions"
@@ -21,16 +22,17 @@ const client = new AcpClient({
 })
 const sessions = new VibeSessions(
   client,
-  { get: async (k) => records.get(k), set: async (k, v: SessionRecord) => void records.set(k, structuredClone(v)), remove: async (k) => void records.delete(k) },
+  {
+    get: (k) => Effect.succeed(records.get(k)),
+    set: (k, v: SessionRecord) => Effect.sync(() => void records.set(k, structuredClone(v))),
+    remove: (k) => Effect.sync(() => void records.delete(k)),
+  },
   { cwd, catalog: lookup },
 )
 const model = new VibeLanguageModel(MODEL, {
   model: lookup,
-  run: async (request) => {
-    const outcome = await sessions.run(request)
-    outcomes.push(outcome)
-    return outcome
-  },
+  run: (request) =>
+    sessions.run(request).pipe(Effect.tap((outcome) => Effect.sync(() => void outcomes.push(outcome)))),
 })
 
 const headers = { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_smoke" }
@@ -85,5 +87,5 @@ try {
   console.log("usage turn1/turn2:", JSON.stringify(outcomes.map((o) => o.result.usage)))
 } finally {
   sessions.dispose()
-  await client.dispose()
+  await Effect.runPromise(client.dispose())
 }
