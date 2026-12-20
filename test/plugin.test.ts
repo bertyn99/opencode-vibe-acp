@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
+import { setTimeout as sleep } from "node:timers/promises"
 import { Effect } from "effect"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -221,7 +222,7 @@ describe("plugin commands & events", () => {
     expect(probeCaps.session).toBeUndefined()
 
     await opencode.ask("zai-glm-5-3", [user("script:notice")], { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_notice" })
-    for (let i = 0; i < 40 && opencode.synthetics.length === 0; i++) await Bun.sleep(20)
+    for (let i = 0; i < 40 && opencode.synthetics.length === 0; i++) await sleep(20)
     expect(opencode.synthetics.at(-1)).toEqual({
       sessionID: "ses_notice",
       text: "[vibe warning] Heads up: something happened",
@@ -242,7 +243,7 @@ describe("plugin commands & events", () => {
       location: { directory: "/other/dir" },
       data: { sessionID: "ses_ev" },
     })
-    await Bun.sleep(30)
+    await sleep(30)
     expect(methods(opencode.env, "session/delete")).toHaveLength(0)
 
     opencode.emitEvent({
@@ -255,7 +256,7 @@ describe("plugin commands & events", () => {
       location: { directory: opencode.directory },
       data: { sessionID: "ses_ev_child", parentID: "ses_ev" },
     })
-    for (let i = 0; i < 40 && methods(opencode.env, "session/fork").length === 0; i++) await Bun.sleep(20)
+    for (let i = 0; i < 40 && methods(opencode.env, "session/fork").length === 0; i++) await sleep(20)
     expect(methods(opencode.env, "_session/set_title")[0].params.title).toBe("My Title")
     expect(methods(opencode.env, "session/fork")).toHaveLength(1)
 
@@ -264,7 +265,7 @@ describe("plugin commands & events", () => {
       location: { directory: opencode.directory },
       data: { sessionID: "ses_ev" },
     })
-    for (let i = 0; i < 40 && methods(opencode.env, "session/delete").length === 0; i++) await Bun.sleep(20)
+    for (let i = 0; i < 40 && methods(opencode.env, "session/delete").length === 0; i++) await sleep(20)
     expect(methods(opencode.env, "session/delete")).toHaveLength(1)
     expect(opencode.store.has("session:ses_ev")).toBe(false)
     // Child fork continues independently after parent deletion.

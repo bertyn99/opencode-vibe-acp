@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
+import { setTimeout as sleep } from "node:timers/promises"
 import { createCatalog, discoverOnce, readCatalog, serializeCatalog } from "../src/catalog"
 import { resolveLevel } from "../src/model"
 import { DEFAULT_CATALOG, THOUGHT_LEVEL_KEY, toModel, type CatalogModel } from "../src/models"
@@ -301,11 +302,11 @@ describe("catalog discovery (no prompts)", () => {
       ["off", "low", "high", "max"],
       [],
     ])
-    await Bun.sleep(10)
+    await sleep(10)
     expect(saved).toHaveLength(1)
     expect(readCatalog(saved[0])).toEqual(discovered)
     catalog.update(discovered)
-    await Bun.sleep(10)
+    await sleep(10)
     expect(saved).toHaveLength(1)
   })
 
@@ -324,14 +325,14 @@ describe("catalog discovery (no prompts)", () => {
     )
     // A probe run against an empty/reduced home reports only a subset; that must not replace the full list.
     catalog.update([{ id: "a", name: "A" }])
-    await Bun.sleep(10)
+    await sleep(10)
     expect(catalog.current().map((model) => model.id)).toEqual(["a", "b", "c", "d"])
     expect(saved).toHaveLength(0)
     expect(logs).toEqual(["catalog update rejected: would drop b, c, d"])
 
     // Dropping one id is rejected the same way.
     catalog.update([{ id: "a", name: "A" }, { id: "b", name: "B" }, { id: "c", name: "C" }])
-    await Bun.sleep(10)
+    await sleep(10)
     expect(catalog.current().map((model) => model.id)).toEqual(["a", "b", "c", "d"])
     expect(saved).toHaveLength(0)
     expect(logs).toEqual(["catalog update rejected: would drop b, c, d", "catalog update rejected: would drop d"])
@@ -343,7 +344,7 @@ describe("catalog discovery (no prompts)", () => {
       { id: "c", name: "C" },
       { id: "d", name: "D" },
     ])
-    await Bun.sleep(10)
+    await sleep(10)
     expect(saved).toHaveLength(0)
     expect(logs).toHaveLength(2)
 
@@ -356,7 +357,7 @@ describe("catalog discovery (no prompts)", () => {
       { id: "e", name: "E" },
     ]
     catalog.update(superset)
-    await Bun.sleep(10)
+    await sleep(10)
     expect(catalog.current().map((model) => model.id)).toEqual(["a", "b", "c", "d", "e"])
     expect(saved).toHaveLength(1)
     expect(readCatalog(saved[0])).toEqual(superset)
@@ -389,13 +390,13 @@ describe("catalog discovery (no prompts)", () => {
     )
     trigger()
     trigger() // already running
-    await Bun.sleep(10)
+    await sleep(10)
     expect(logs).toEqual(["model discovery failed"])
     trigger() // retried after the failure
     trigger()
-    await Bun.sleep(10)
+    await sleep(10)
     trigger() // done: never again
-    await Bun.sleep(10)
+    await sleep(10)
     expect(calls).toBe(2)
     expect(applied).toEqual([1])
   })

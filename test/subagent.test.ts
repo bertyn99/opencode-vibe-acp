@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
+import { setTimeout as sleep } from "node:timers/promises"
 import { KIND_HEADER, SESSION_HEADER } from "../src/model"
 import { createHost, type FakeOpenCode } from "./support/fake-opencode"
 import { assistant, fakeEnv, methods, run, user, variant } from "./helpers"
@@ -62,7 +63,7 @@ describe("subagent sessions", () => {
       location: { directory: opencode.directory },
       data: { sessionID: "ses_subagent_fork", parentID: "ses_parent" },
     })
-    for (let i = 0; i < 40 && !opencode.store.has("session:ses_subagent_fork"); i++) await Bun.sleep(20)
+    for (let i = 0; i < 40 && !opencode.store.has("session:ses_subagent_fork"); i++) await sleep(20)
     expect(opencode.store.has("session:ses_subagent_fork")).toBe(true)
 
     const [p2, c2] = await Promise.all([
@@ -135,7 +136,7 @@ describe("subagent sessions", () => {
       location: { directory: opencode.directory },
       data: { sessionID: "ses_sub_del" },
     })
-    for (let i = 0; i < 40 && methods(opencode.env, "session/delete").length === 0; i++) await Bun.sleep(20)
+    for (let i = 0; i < 40 && methods(opencode.env, "session/delete").length === 0; i++) await sleep(20)
 
     expect(methods(opencode.env, "session/delete")[0]!.params.sessionId).toBe(childRecord.acpSessionId)
     expect(opencode.store.has("session:ses_sub_del")).toBe(false)

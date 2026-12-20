@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
+import { setTimeout as sleep } from "node:timers/promises"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -307,7 +308,7 @@ describe("restart reattach", () => {
     const env = fakeEnv()
     const { model, outcomes } = setup(env, memoryStore(), { idleMs: 40 })
     const one = await run(model(), [user("hello")])
-    await Bun.sleep(300)
+    await sleep(300)
     expect(methods(env, "session/close")).toHaveLength(1)
     await run(model(), [user("hello"), assistant(one.text), user("again")])
     expect(outcomes.map((outcome) => outcome.mode)).toEqual(["fresh", "reattached"])

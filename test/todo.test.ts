@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
 import { echoReply, fakeEnv, harness, memoryStore, methods, primaryHeaders, run, user } from "./helpers"
 
 const open: { close(): Promise<void> }[] = []

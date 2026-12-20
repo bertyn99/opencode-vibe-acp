@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
 import { AcpClient, choosePermission } from "../src/acp/client"
 import { AcpRpcError, type SessionUpdate } from "../src/acp/types"
 import { fakeClient, fakeEnv, methods, received } from "./helpers"

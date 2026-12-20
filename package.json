@@ -10,15 +10,16 @@
   "description": "OpenCode plugin to use your Mistral Vibe subscription over the official vibe ACP",
   "type": "module",
   "license": "MIT",
+  "packageManager": "bun@1.5.0",
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "test": "bun test",
+    "test": "vitest run",
     "audit": "bun run scripts/session-audit.ts",
     "audit:acp": "bun run scripts/acp-audit.ts",
-    "typecheck": "tsc --noEmit",
-    "build": "tsup && tsc -p tsconfig.build.json",
+    "typecheck": "tsrs --noEmit",
+    "build": "tsdown && tsrs -p tsconfig.build.json",
     "smoke": "bun run scripts/smoke.ts"
   },
   "main": "dist/plugin.js",
@@ -34,13 +35,16 @@
     "acp"
   ],
   "dependencies": {
-    "effect": "^4.1.0"
+    "effect": "4.1.0"
   },
   "devDependencies": {
     "@ai-sdk/provider": "4.0.40",
     "@opencode/plugin": "^2.5.1",
+    "@opencode/schema": "^2.5.1",
     "@types/bun": "latest",
-    "tsup": "^9.0.0",
-    "typescript": "^7.0.2"
+    "@types/node": "^24.0.0",
+    "tsdown": "^0.23.11",
+    "tsrs": "^7.1.0",
+    "vitest": "^4.0.0"
   }
 }

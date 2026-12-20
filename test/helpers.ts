@@ -2,13 +2,14 @@ import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/p
 import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { AcpClient, type AcpClientOptions } from "../src/acp/client"
 import { VibeLanguageModel, KIND_HEADER, SESSION_HEADER } from "../src/model"
 import { VibeSessions, type RunOutcome, type SessionsOptions } from "../src/sessions"
 import type { CatalogModel } from "../src/models"
 import type { SessionRecord } from "../src/sync/decide"
 
-const FAKE = join(import.meta.dir, "fake-agent.ts")
+const FAKE = fileURLToPath(new URL("./fake-agent.ts", import.meta.url))
 
 /** The real vibe-acp 3.1.3 catalog: the same four base models `DEFAULT_CATALOG` lists. */
 export const FAKE_CATALOG: CatalogModel[] = [

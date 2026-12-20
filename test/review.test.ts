@@ -1,5 +1,6 @@
 // Regression tests for the independent review (C1-C3, M1-M7, minor items).
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
+import { setTimeout as sleep } from "node:timers/promises"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { AcpClient } from "../src/acp/client"
 import { contentText } from "../src/acp/content"
@@ -206,7 +207,7 @@ describe("C3 and M5: process lifecycle", () => {
     const restarting = client.start().catch((error: Error) => error)
     await client.dispose()
     expect(String(await restarting)).toMatch(/disposed/)
-    await Bun.sleep(600)
+    await sleep(600)
     expect(methods(env, "initialize")).toHaveLength(1)
     // not even a second process was launched
     expect(received(env).filter((entry) => entry.event === "started")).toHaveLength(1)
@@ -218,7 +219,7 @@ describe("C3 and M5: process lifecycle", () => {
     setControl(env, { hangInit: true })
     const client = fakeClient(env, { startTimeoutMs: 30_000 })
     const starting = client.start().catch((error: Error) => error)
-    await Bun.sleep(150)
+    await sleep(150)
     await client.dispose()
     expect(String(await starting)).toBeTruthy()
     expect(client.running).toBe(false)
@@ -378,7 +379,7 @@ describe("M7: model catalog refresh", () => {
       { id: "a", name: "A" },
       { id: "b", name: "B" },
     ])
-    await Bun.sleep(20)
+    await sleep(20)
     expect(persisted).toBe(1)
     expect(logs).toEqual(["catalog refresh failed"])
     expect(catalog.current()).toEqual([

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, test } from "vitest"
 import { filterMcpNoise, isMcpNoiseText } from "../src/context-hygiene"
 
 /** Real injected formats observed in OpenCode's session DB (ordinal-0 assistant text parts). */

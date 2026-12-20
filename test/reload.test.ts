@@ -1,7 +1,8 @@
 // Regression tests for the "vibe ACP client is disposed" bug: OpenCode keeps SDKs and language models across plugin
 // reloads (core/src/aisdk.ts `sdks`/`languages` maps are never cleared), so a model created by an older plugin
 // generation must still reach the live runtime, and reloads must never leave two vibe processes behind.
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
+import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
 import { createPlugin, runEffectPlugin } from "../src/plugin"
@@ -33,7 +34,7 @@ const alive = (pid: number) => {
 }
 const livePids = (env: FakeEnv) => received(env).filter((entry) => entry.event === "started").map((entry) => entry.pid as number).filter(alive)
 async function settle(env: FakeEnv, expected: number) {
-  for (let i = 0; i < 60 && livePids(env).length !== expected; i++) await Bun.sleep(50)
+  for (let i = 0; i < 60 && livePids(env).length !== expected; i++) await sleep(50)
   return livePids(env).length
 }
 const errorOf = (parts: Awaited<ReturnType<typeof run>>["parts"]) => (parts.find((part) => part.type === "error") as any)?.error as Error
@@ -181,7 +182,7 @@ describe("runtime registry", () => {
     const two = fake()
     const releaseOne = install(key, one)
     const releaseTwo = install(key, two)
-    await Bun.sleep(10)
+    await sleep(10)
     expect(one.disposals).toBe(1)
     expect(resolve(key)).toBe(two)
     await releaseOne()

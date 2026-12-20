@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { retryDecision, toAcpMcpServers, type McpServerLike } from "../src/plugin"
 import { AcpRpcError, type AcpMcpServer } from "../src/acp/types"

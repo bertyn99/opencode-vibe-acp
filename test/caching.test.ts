@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
+import { setTimeout as sleep } from "node:timers/promises"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createCatalog, discoverOnce, readCatalog, serializeCatalog } from "../src/catalog"
@@ -83,7 +84,7 @@ describe("catalog.v2 persistence & cache lifecycle", () => {
     )
 
     trigger()
-    await Bun.sleep(10)
+    await sleep(10)
     expect(calls).toBe(1)
     expect(applied).toHaveLength(0)
 
@@ -91,7 +92,7 @@ describe("catalog.v2 persistence & cache lifecycle", () => {
     shouldFail = false
     trigger()
     trigger() // second concurrent call ignored while running/done
-    await Bun.sleep(10)
+    await sleep(10)
     expect(calls).toBe(2)
     expect(applied).toHaveLength(1)
   })
@@ -143,7 +144,7 @@ describe("plugin caching & provider reload integration", () => {
     const initialReloads = opencode.reloadCount
 
     await opencode.ask("zai-glm-5-3", [user("hello")], { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_cache" })
-    for (let i = 0; i < 40 && opencode.reloadCount <= initialReloads; i++) await Bun.sleep(20)
+    for (let i = 0; i < 40 && opencode.reloadCount <= initialReloads; i++) await sleep(20)
 
     expect(opencode.reloadCount).toBeGreaterThan(initialReloads)
     const cached = readCatalog(opencode.store.get("catalog.v2"))?.find((m) => m.id === "zai-glm-5-3")

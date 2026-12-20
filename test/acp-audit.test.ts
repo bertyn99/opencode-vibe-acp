@@ -3,7 +3,7 @@
  * ID (A1..A33) is pinned to its current conformance status; when a gap is implemented, flip
  * its pin to "supported" in the same change — the eval exits 1 until every pin is supported.
  */
-import { describe, expect, test } from "bun:test"
+import { describe, expect, test } from "vitest"
 import { CHECKS, loadSources, runChecks, type AcpStatus } from "../scripts/acp-audit"
 
 const sources = loadSources(new URL("../src", import.meta.url).pathname)

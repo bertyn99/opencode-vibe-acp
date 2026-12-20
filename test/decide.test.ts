@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, test } from "vitest"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { decide, type SessionRecord } from "../src/sync/decide"
 import { ANY_REPLY, assistantHash, groups } from "../src/sync/fingerprint"

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test"
+import { describe, expect, it } from "vitest"
 import type { ToolCallUpdate } from "../src/acp/types"
 import { registerVibeCommands, type CommandEditorLike } from "../src/bridges/commands"
 import { ProcessTracker, selectProcess, type ProcessRow, type TrackedProcess } from "../src/bridges/processes"

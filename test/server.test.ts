@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
 import {
   AcpRpcError,
   AUTH_CHECK_RETRYABLE_CODE,

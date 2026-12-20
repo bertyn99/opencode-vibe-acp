@@ -2,7 +2,7 @@
 // grades real OpenCode sessions from the local store against checks F1..F8 and exits 1 on
 // failure. Each describe below pins, with the scripted fake agent, the bridge behavior behind
 // the same check ID, so a regression fails `bun test` instead of only the next audit.
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { ElicitationCreateRequest, PromptUsage, ToolCallUpdate } from "../src/acp/types"
 import { AcpRpcError } from "../src/acp/types"

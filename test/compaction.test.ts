@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "vitest"
 import { COMPACTION_FAILED_CODE, CONTEXT_TOO_LONG_CODE } from "../src/acp/types"
 import { compactionThreshold } from "../src/home-catalog"
 import { KIND_HEADER, SESSION_HEADER } from "../src/model"

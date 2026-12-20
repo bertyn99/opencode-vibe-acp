@@ -71,6 +71,19 @@ const MAX_BACKOFF_MS = 10_000
 const STABLE_RUN_MS = 30_000
 
 /**
+ * Maps a spawn failure to an actionable message. Node can report a missing executable two ways:
+ * an async `error` event (ENOENT), or a synchronous throw from `spawn()` itself — e.g. ENOTDIR when
+ * a PATH entry is a file rather than a directory (WSL interop paths do this).
+ */
+function startError(command: string, error: NodeJS.ErrnoException): Error {
+  return new Error(
+    error.code === "ENOENT" || error.code === "ENOTDIR"
+      ? `vibe executable not found (${command}). Install Mistral Vibe (\`uv tool install mistral-vibe\`) and make sure \`vibe-acp\` is on PATH.`
+      : `failed to start ${command}: ${error.message}`,
+  )
+}
+
+/**
  * One long-lived `vibe-acp` child process speaking newline-delimited JSON-RPC 2.0 on stdio.
  * It starts lazily, answers the agent's own requests (permissions) and routes `session/update`
  * notifications to the listener registered for the session.
@@ -263,12 +276,19 @@ export class AcpClient {
     const argv = this.options.argv ?? []
     this.options.debug?.("spawn", { command, argv })
     this.stderrTail = ""
-    const child = spawn(command, argv, {
-      cwd: this.options.cwd,
-      env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", ...(this.options.env ?? {}) },
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    })
+    // Node can also throw synchronously from spawn() itself (e.g. ENOTDIR when a PATH entry is a
+    // file rather than a directory); bun reports the same failure as an async error event instead.
+    let child: ChildProcess
+    try {
+      child = spawn(command, argv, {
+        cwd: this.options.cwd,
+        env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", ...(this.options.env ?? {}) },
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      })
+    } catch (error) {
+      throw startError(command, error as NodeJS.ErrnoException)
+    }
     this.closed = false
     this.child = child
     this.generation++
@@ -278,7 +298,7 @@ export class AcpClient {
       child.once("error", (error: NodeJS.ErrnoException) => {
         reject(
           new Error(
-            error.code === "ENOENT"
+            error.code === "ENOENT" || error.code === "ENOTDIR"
               ? `vibe executable not found (${command}). Install Mistral Vibe (\`uv tool install mistral-vibe\`) and make sure \`vibe-acp\` is on PATH.`
               : `failed to start ${command}: ${error.message}`,
           ),

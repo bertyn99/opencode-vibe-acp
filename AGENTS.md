@@ -1,21 +1,21 @@
 # AGENTS.md
 
-OpenCode v2 plugin that exposes Mistral Vibe models (`vibe/...`) through the official `vibe-acp` binary over ACP. Single Bun/TypeScript package; no monorepo, no CI.
+OpenCode v2 plugin that exposes Mistral Vibe models (`vibe/...`) through the official `vibe-acp` binary over ACP. Single TypeScript package (bun + vitest); no monorepo, no CI.
 
 ## Commands
 
-Bun is the toolchain (not npm/node):
+Bun is the package manager and script runtime; tests run on vitest (use `bun run test`, not `bun test` — the latter invokes bun's own runner):
 
-- `bun test` — full suite (offline: tests use the scripted fake in `test/fake-agent.ts`, no real CLI needed)
-- `bun test test/convert.test.ts` — single file; `bun test -t "name"` for a filter
-- `bun run typecheck` — `tsc --noEmit` over `src`, `test`, `scripts`; run alongside tests, they catch different things
-- `bun run build` — tsup bundles JS, then `tsc -p tsconfig.build.json` emits declarations. Both steps required; only `dist/` publishes (`main`/`types` point there)
+- `bun run test` — full suite (offline: tests use the scripted fake in `test/fake-agent.ts`, no real CLI needed)
+- `bun run test test/convert.test.ts` — single file; `bun run test -t "name"` for a filter
+- `bun run typecheck` — `tsrs --noEmit` (oxc-project's Rust port of the TS 7.1 checker, drop-in `tsc` replacement) over `src`, `test`, `scripts`; run alongside tests, they catch different things
+- `bun run build` — tsdown (rolldown-powered, tsup successor) bundles JS, then `tsrs -p tsconfig.build.json` emits declarations. Both steps required; only `dist/` publishes (`main`/`types` point there)
 - `bun run audit` — session-audit eval over the real OpenCode session DB (`scripts/session-audit.ts`, checks F1–F8; exits 1 on any failed check)
 - `bun run audit:acp` — ACP v1 conformance eval over `src/` (`scripts/acp-audit.ts`, checks A1–A33; exits 1 while any check is not fully supported, `--allow-gaps` to report only). Pins live in `test/audit-findings.test.ts` / `test/acp-audit.test.ts` — flip a pin in the same change that implements a gap.
 
-Live scripts hit the real Vibe subscription (cost tokens, need `vibe` signed in and `vibe-acp` on PATH) — not part of `bun test`:
+Live scripts hit the real Vibe subscription (cost tokens, need `vibe` signed in and `vibe-acp` on PATH) — not part of `bun run test`:
 
-- `bun run scripts/smoke.ts` — two real prompts through the model layer
+- `bun run smoke` — two real prompts through the model layer
 - `bun run scripts/reload-live.ts` (optional `RELOAD_MODEL=...`) — plugin hot-reload behavior
 
 ## Architecture notes

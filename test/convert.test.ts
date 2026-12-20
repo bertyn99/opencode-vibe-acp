@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, test } from "vitest"
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { PlanEntry, SessionUpdate } from "../src/acp/types"
 import { finishPart, mapUsage, normalizePath, UpdateConverter } from "../src/convert"

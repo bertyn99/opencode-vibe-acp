@@ -1,4 +1,4 @@
-import { defineConfig } from "tsup";
+import { defineConfig } from "tsdown";
 
 export default defineConfig({
   entry: ["src/plugin.ts"],
@@ -6,4 +6,5 @@ export default defineConfig({
   dts: false,
   clean: true,
   minify: true,
+  fixedExtension: false,
 });

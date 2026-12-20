@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test"
+import { afterEach, describe, expect, it } from "vitest"
 import { writeFileSync } from "node:fs"
 import { createHost } from "./support/fake-opencode"
 import { primaryHeaders, user } from "./helpers"
