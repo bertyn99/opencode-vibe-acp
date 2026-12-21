@@ -7,4 +7,5 @@ export default defineConfig({
   clean: true,
   minify: true,
   fixedExtension: false,
+  copy: [{ from: "src/subagent-bridge.mjs", to: "dist", flatten: true }],
 });

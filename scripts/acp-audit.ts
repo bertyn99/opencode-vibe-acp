@@ -70,7 +70,7 @@ export const CHECKS: AcpCheck[] = [
   { id: "A31", spec: "ToolCall.name (spec field) preferred over _meta.tool_name", note: "read the v1 top-level tool name first; keep the vibe _meta extension as fallback only", any: [/\btoolCall\??\.name\b/, /\bupdate\.name\b/, /\bname\s*\?\?\s*[^;\n]*_meta/], partial: [/_meta\?\.tool_name/] },
   // -- protocol -----------------------------------------------------------------------
   { id: "A32", spec: "protocolVersion pinned to 1", note: "stay on ACP v1 (v2 draft is watchlist only)", all: [/protocolVersion:\s*1/] },
-  { id: "A33", spec: "Mcp servers forwarded on session/new + session/resume", note: "serialize OpenCode MCP servers into both payloads (vibe-acp 3.2+)", all: [/mcpServers:\s*this\.options\.mcpServers/] },
+  { id: "A33", spec: "Mcp servers forwarded on session/new + session/resume", note: "serialize OpenCode MCP servers into both payloads (vibe-acp 3.2+)", all: [/mcpServers:\s*this\.(?:options\.mcpServers|mcpServersFor\()/] },
 ]
 
 // ---------------------------------------------------------------------------

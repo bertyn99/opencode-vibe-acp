@@ -38,18 +38,20 @@ export function fakeEnv() {
 export type FakeEnv = ReturnType<typeof fakeEnv>
 
 export function fakeClient(env: FakeEnv, options: AcpClientOptions = {}) {
+  const { env: extraEnv, ...rest } = options
   return new AcpClient({
     command: process.execPath,
     argv: [FAKE],
+    backoffMs: 1,
+    ...rest,
     env: {
       ...process.env,
+      ...extraEnv,
       FAKE_VIBE_LOG: env.log,
       FAKE_VIBE_STATE: env.state,
       FAKE_VIBE_CONTROL: env.control,
       FAKE_VIBE_CWD: env.cwd,
     },
-    backoffMs: 1,
-    ...options,
   })
 }
 

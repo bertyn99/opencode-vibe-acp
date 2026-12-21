@@ -2,6 +2,7 @@
 // The behaviour of a prompt is chosen by a `script:<name>` marker in the prompt text (last one wins).
 // FAKE_VIBE_LOG   - file that receives one JSON line per request/notification/response seen from the client
 // FAKE_VIBE_STATE - file standing in for vibe's on-disk conversations (survives process restarts)
+import { spawn } from "node:child_process"
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { createInterface } from "node:readline"
 
@@ -19,6 +20,7 @@ const disk: Record<string, Conversation> = STATE && existsSync(STATE) ? JSON.par
 const live = new Map<string, Conversation>()
 const cancels = new Map<string, () => void>()
 const promptSessions = new Map<unknown, string>()
+const mcpServers = new Map<string, any[]>()
 const waiters = new Map<number, (message: any) => void>()
 let nextRequest = 1000
 
@@ -111,6 +113,73 @@ function request(method: string, params: unknown) {
   return new Promise<any>((resolve) => waiters.set(id, resolve))
 }
 
+/** Calls the plugin's real stdio MCP client, which parks the call on its loopback TCP bridge. */
+async function callNativeSubagent(
+  sessionId: string,
+  input: Record<string, unknown>,
+  onCall?: () => void,
+): Promise<any> {
+  const server = mcpServers.get(sessionId)?.find((entry) => entry.name === "opencode-host")
+  if (!server) throw new Error("the session has no opencode-host MCP descriptor")
+  const child = spawn(server.command, server.args ?? [], {
+    env: {
+      ...process.env,
+      ...Object.fromEntries((server.env ?? []).map((entry: { name: string; value: string }) => [entry.name, entry.value])),
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  })
+  const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
+  let nextId = 1
+  let buffer = ""
+  const fail = (error: Error) => {
+    for (const waiter of pending.values()) waiter.reject(error)
+    pending.clear()
+  }
+  child.once("error", fail)
+  child.once("exit", (code) => fail(new Error(`subagent bridge exited (${code ?? "signal"})`)))
+  child.stderr.on("data", () => {})
+  child.stdout.setEncoding("utf8")
+  child.stdout.on("data", (chunk: string) => {
+    buffer += chunk
+    for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+      const line = buffer.slice(0, index).trim()
+      buffer = buffer.slice(index + 1)
+      if (!line) continue
+      const message = JSON.parse(line)
+      if (message.id === undefined) continue
+      const waiter = pending.get(message.id)
+      if (!waiter) continue
+      pending.delete(message.id)
+      if (message.error) waiter.reject(new Error(message.error.message ?? "MCP request failed"))
+      else waiter.resolve(message.result)
+    }
+  })
+  const write = (message: unknown) => child.stdin.write(JSON.stringify(message) + "\n")
+  const rpc = (method: string, params: unknown) =>
+    new Promise<any>((resolve, reject) => {
+      const id = nextId++
+      pending.set(id, { resolve, reject })
+      write({ jsonrpc: "2.0", id, method, params })
+    })
+  try {
+    await rpc("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "fake-vibe", version: "1" },
+    })
+    write({ jsonrpc: "2.0", method: "notifications/initialized" })
+    const listed = await rpc("tools/list", {})
+    if (!listed.tools?.some((tool: { name?: string }) => tool.name === "subagent")) {
+      throw new Error("the bridge did not advertise subagent")
+    }
+    const calling = rpc("tools/call", { name: "subagent", arguments: input })
+    onCall?.()
+    return await calling
+  } finally {
+    child.kill()
+  }
+}
+
 /** A Vibe tool call: identity lives in `toolCallId`, the internal name in `_meta.tool_name`; there is no top-level `name`. */
 const toolCall = (status: string, extra: Record<string, unknown> = {}) => ({
   sessionUpdate: status === "pending" || status === "in_progress" ? "tool_call" : "tool_call_update",
@@ -178,6 +247,65 @@ async function prompt(id: unknown, params: any) {
   })
 
   switch (script) {
+    case "native-subagent":
+    case "native-subagent-gated": {
+      const gated = script === "native-subagent-gated"
+      const bridgeId = `bridge_${conversation.prompts}`
+      const input = { agent: "general", description: "Native child", prompt: "Do the child task" }
+      chunk(gated ? "before " : "parent ")
+      if (gated) update(sessionId, toolCall("in_progress"))
+      update(sessionId, {
+        sessionUpdate: "tool_call",
+        toolCallId: bridgeId,
+        title: "OpenCode subagent",
+        kind: "execute",
+        status: "in_progress",
+        rawInput: input,
+        _meta: { tool_name: "mcp_opencode_host.subagent" },
+      })
+      let markCalled: () => void = () => {}
+      const called = new Promise<void>((resolve) => {
+        markCalled = resolve
+      })
+      const calling = callNativeSubagent(sessionId, input, markCalled).then(
+        (result) => ({ result }),
+        (error) => ({ error }),
+      )
+      if (gated) {
+        // Let the bridge park the MCP call while the earlier native Vibe tool is still open.
+        await Promise.race([called, calling.then(() => undefined)])
+        await sleep(50)
+        update(
+          sessionId,
+          toolCall("completed", {
+            rawOutput: { stdout: "native-ok\n", stderr: "", output: "native-ok\n", truncated: false },
+          }),
+        )
+      }
+      const outcome = await calling
+      if ("error" in outcome) {
+        const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error)
+        update(sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: bridgeId,
+          status: "failed",
+          rawOutput: { error: message },
+          _meta: { tool_name: "mcp_opencode_host.subagent" },
+        })
+        chunk(`bridge-error:${message}`)
+      } else {
+        update(sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: bridgeId,
+          status: "completed",
+          rawOutput: outcome.result,
+          _meta: { tool_name: "mcp_opencode_host.subagent" },
+        })
+        const text = (outcome.result.content ?? []).map((item: { text?: string }) => item.text ?? "").join("\n")
+        chunk(`native:${text}`)
+      }
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    }
     case "config":
       chunk(`cfg:${conversation.model}/${conversation.level}`)
       return reply(id, { stopReason: "end_turn", usage: usage() })
@@ -449,6 +577,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       const sessionId = crypto.randomUUID()
       const fresh = FRESH()
       live.set(sessionId, fresh)
+      mcpServers.set(sessionId, params.mcpServers ?? [])
       return newSession(sessionId, fresh).then((setup) => reply(id, setup))
     }
     case "session/resume": {
@@ -463,6 +592,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (!previous) return fail(id, -32602, `Session not found: ${params.sessionId}`)
       const resumed = { ...FRESH(), prompts: previous.prompts }
       live.set(params.sessionId, resumed)
+      mcpServers.set(params.sessionId, params.mcpServers ?? [])
       // 3.2.2 answers with the resumed modes/configOptions; 3.1.3 answered `{}` (emulated via legacyResume).
       if (control().legacyResume) return reply(id, {})
       return newSession(params.sessionId, resumed).then(({ modes, configOptions, _meta }) => reply(id, { modes, configOptions, _meta }))
@@ -500,6 +630,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       const sessionId = crypto.randomUUID()
       const forked = { ...parent }
       live.set(sessionId, forked)
+      mcpServers.set(sessionId, params.mcpServers ?? [])
       disk[sessionId] = forked
       save()
       return reply(id, { sessionId })

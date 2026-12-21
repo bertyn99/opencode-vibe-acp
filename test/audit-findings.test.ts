@@ -66,6 +66,13 @@ describe("F1: one streamed name per tool capability (eval: native vs vibe_ colli
     expect(toolName(call("c1", "agents.spawn"))).toBe("subagent")
   })
 
+  test("qualified Vibe built-ins never acquire a second vibe prefix", () => {
+    expect(toolName(call("c1", "vibe.todo"))).toBe("vibe_todo")
+    expect(toolName(call("c1", "vibe.web_search"))).toBe("vibe_web_search")
+    expect(toolName(call("c1", "vibe.unified_harness_scratchpad"))).toBe("vibe_unified_harness_scratchpad")
+    expect(toolName(call("c1", "vibe_todo"))).toBe("vibe_todo")
+  })
+
   test("each capability maps to exactly one name; unknown tools get one sanitized vibe_ name", () => {
     const bases = ["bash", "read_file", "write_file", "skill", "agents.spawn", "edit", "grep", "execute", "webfetch", "mcp__server.tool"]
     const names = bases.map((base) => toolName(call("c1", base)))

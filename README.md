@@ -44,6 +44,9 @@ Options go under the plugin entry in `opencode.jsonc` (`{ "package": "@yggdraz/o
 | `titleModel` | `string`                        | unset   | Route title generation to this Vibe model id instead of the active chat model                                                        |
 | `probeHome`  | `string`                        | unset   | Vibe home directory used by the model-discovery probe only. By default the real `~/.vibe` is mirrored into a temp dir (volatile entries excluded), so probing never mutates your real config |
 | `debug`      | `boolean`                       | `false` | Log ACP traffic, extension notifications and internal decisions to stderr (`[@yggdraz/opencode-vibe-acp] …`)                        |
+| `elicitation` | `boolean`                      | `true`  | Bridge interactive `ask_user_question` prompts to OpenCode's native `session.form`; set `false` to opt out |
+| `delegateSubagents` | `boolean`                  | `true`  | Route delegation through OpenCode's native `subagent` tool, preserving real, clickable child sessions; disables Vibe's own delegation while enabled; set `false` to opt out |
+| `editPresentations` | `boolean`                    | `false` | Render completed Vibe edits with OpenCode's native diff view instead of a markdown result; marked calls never write the file a second time |
 
 `vibe-acp` takes no arguments; it is started in the project directory and inherits your existing Vibe sign-in. The
 plugin never calls `authenticate`, because the CLI is already logged in.
@@ -65,8 +68,18 @@ bridge to OpenCode's native `session.form`, and OpenCode compaction (`session.ho
 in-place `/compact` when a Vibe conversation is active.
 
 Plugin options (`opencode.jsonc`): `permission` (`allow` | `deny` | `ask`), `mode`, `titleModel`, `command`,
-`probeHome`, `debug`, `elicitation` (default `true`), `nativeCompaction` (default `true`), `syncAgentMode`
-(default `true`), `agentModeMap`, and `delegateTools` (`{ fs?: boolean; terminal?: boolean }`, default `false`).
+`probeHome`, `debug`, `elicitation` (default `true`; set `false` to opt out), `nativeCompaction` (default `true`), `syncAgentMode`
+(default `true`), `agentModeMap`, `delegateTools` (`{ fs?: boolean; terminal?: boolean }`, default `false`), and
+`delegateSubagents` (default `true`; set `false` to opt out), and `editPresentations` (default `false`).
+
+By default, Vibe exposes OpenCode's native `subagent` schema through a private, loopback-only
+MCP bridge; set `delegateSubagents: false` to opt out. OpenCode executes the call itself, so the child is a real OpenCode session rather than a synthetic Vibe
+session. The child runs in the background and its result arrives as a later message; Vibe's own delegation is disabled
+for the main client to avoid two competing delegation paths. This requires a host and `vibe-acp` version with the
+native `subagent` tool and ACP MCP server support. The bridge uses the current Node/Bun executable when it can run a
+script; compiled OpenCode hosts need `node` on `PATH` for the private stdio transport.
+
+Set `editPresentations: true` to mirror completed Vibe edits as marked, local OpenCode `edit` calls. A wrapped executor returns Vibe's diff as `metadata.files` without touching disk, which is what OpenCode's native diff view reads. Vibe's permission check has already run, so these marked calls bypass OpenCode's edit permission and file snapshot; consequently OpenCode rewind snapshots do not cover them. Batch edits, writes, helper turns, and calls made while the flag is off keep the existing markdown rendering.
 
 ### Models and thinking levels
 
@@ -105,6 +118,6 @@ back to `ask`).
 
 ## Known limitations
 
-- **Vibe** uses its own system prompt and tools; OpenCode's tools and agents are not offered to it
+- **Vibe** uses its own system prompt and tools; OpenCode's tools and agents are not offered to it, except for the native `subagent` bridge (enabled by default; opt out with `delegateSubagents: false`)
 - titles use the chat model through Vibe unless `titleModel` is set, so each one costs tokens
 - a resumed conversation on vibe-acp older than 3.2.2 is re-configured on its first message, because those builds forget the model and thinking level on resume

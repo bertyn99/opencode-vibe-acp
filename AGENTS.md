@@ -26,6 +26,16 @@ Live scripts hit the real Vibe subscription (cost tokens, need `vibe` signed in 
 - `src/sync/` implements session continuity: prompts are split into groups and hashed (key-order-independent canonical JSON in `sync/canonical.ts`), persisted as a `SessionRecord`, and `sync/decide.ts` picks fresh/resume/replace. A trailing `ANY_REPLY` marker means vibe took the turn but never finished it — such turns are never re-sent.
 - Tests in `test/review.test.ts` are grouped by numbered constraints (C1–C3, M1–M7) from an independent review; the behavior each group pins is documented at the top of that file.
 
+## Reference checkouts
+
+`opencode.json` declares three OpenCode references. Their checkouts live under `~/.local/share/opencode/repos/github.com/` (layout per https://opencode.ai/docs/references/):
+
+- `vibe` → `mistralai/mistral-vibe` at `~/.local/share/opencode/repos/github.com/mistralai/mistral-vibe` — the ACP server this plugin drives. Consult for exact Vibe-side tool schemas, the elicitation contract, and event shapes a bridge must match.
+- `acp` → `agentclientprotocol/agent-client-protocol` at `~/.local/share/opencode/repos/github.com/agentclientprotocol/agent-client-protocol` — the ACP spec: JSON-RPC methods and session notifications (`session/update`, `elicitation/create`, permission requests) both sides of the bridge must speak.
+- `opencode` → `sst/opencode` at `~/.local/share/opencode/repos/github.com/sst/opencode` — the host app this plugin loads into. Consult for the plugin API (`Plugin.define`, ctx hooks) and the session storage schema. Tracked on branch `dev`; the repo was renamed to `anomalyco/opencode` upstream (the `sst/opencode` remote still redirects).
+
+Treat these checkouts as **read-only**: OpenCode refreshes them in the background (24-hour eligibility cycle) and a refresh resets local changes. Never edit files there — copy what you need into this repo or a scratchpad.
+
 ## Learning more about Effect
 
 This repository uses the Effect TypeScript library (`effect` dependency; the plugin entry is an `@opencode/plugin/effect` `Plugin.define({ id, effect })`).

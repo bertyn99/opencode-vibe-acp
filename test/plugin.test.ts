@@ -76,7 +76,7 @@ describe("plugin setup & provider registration", () => {
   })
 
   test("mcp.transform replaces servers in place on reload without duplicating and disposes on teardown", async () => {
-    const opencode = host()
+    const opencode = host({ delegateSubagents: false })
     opencode.mcpEntries = [["docs", { type: "remote", url: "https://docs.example.com/mcp" }]]
     const cleanup = await opencode.load()
 

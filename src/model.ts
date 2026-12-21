@@ -1,4 +1,4 @@
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
@@ -24,7 +24,9 @@ import {
   SESSION_OPEN_ELSEWHERE_CODE,
   TURN_ALREADY_RUNNING_CODE,
 } from "./acp/types"
-import { finishPart, UpdateConverter } from "./convert"
+import { streamEffectAi, type EffectTransportCall } from "./effect-ai"
+import type { EditPresentationRegistry } from "./edit-presentation"
+import { finishPart, HostStreamAdapter } from "./host-adapter"
 import { PROVIDER_ID as CATALOG_PROVIDER_ID, requestedLevel, THOUGHT_LEVEL_KEY, type CatalogModel } from "./models"
 import { userContent } from "./sync/render"
 import { VibeRetryableError, type RunOutcome, type RunRequest } from "./sessions"
@@ -43,6 +45,10 @@ export interface ModelDependencies {
   model?: (modelId: string) => CatalogModel | undefined
   /** Records the context window Vibe reported in `usage_update.size`, so the catalog can show it. */
   learn?: (modelId: string, context: number) => void
+  /** Whether the active runtime can delegate to OpenCode's native subagent tool. */
+  delegation?: () => boolean
+  /** The current generation's edit-presentation registry, when the opt-in flag wrapped OpenCode's edit executor. */
+  editPresentations?: () => EditPresentationRegistry | undefined
 }
 
 /**
@@ -143,24 +149,33 @@ export class VibeLanguageModel implements LanguageModelV3 {
     const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal
     const headers = options.headers ?? {}
     const primary = headers[KIND_HEADER] === "primary"
-    const converter = new UpdateConverter({
-      onContext: (size) => this.dependencies.learn?.(this.modelId, size),
-    })
     let cancelled = false
+    let closed = false
     let task: Promise<void> = Promise.resolve()
 
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
         const emit = (parts: LanguageModelV3StreamPart[]) => {
-          if (cancelled) return
+          if (cancelled || closed) return
           for (const part of parts) controller.enqueue(part)
         }
+        const close = () => {
+          if (cancelled || closed) return
+          closed = true
+          controller.close()
+        }
         const warnings: SharedV3Warning[] = []
-        if (primary && (options.tools?.length ?? 0) > 0) {
+        const delegation = primary && (this.dependencies.delegation?.() ?? false)
+        const unsupported = (options.tools ?? []).filter(
+          (tool) => !delegation || tool.type !== "function" || tool.name !== "subagent",
+        )
+        if (primary && unsupported.length > 0) {
           warnings.push({
             type: "unsupported",
             feature: "tools",
-            details: "Vibe runs its own tools; OpenCode's tools and agents are not offered to it (configured MCP servers are passed through).",
+            details: delegation
+              ? "Vibe runs its own tools; OpenCode's other tools and agents are not offered to it (configured MCP servers are passed through)."
+              : "Vibe runs its own tools; OpenCode's tools and agents are not offered to it (configured MCP servers are passed through).",
           })
         }
         const thinking = resolveLevel(this.modelId, options.providerOptions, this.dependencies.model)
@@ -172,39 +187,46 @@ export class VibeLanguageModel implements LanguageModelV3 {
         }
         emit([{ type: "stream-start", warnings }, { type: "response-metadata", modelId: this.modelId }])
 
-        // `Effect.suspend` so that a dependency that throws instead of returning an Effect still ends the
-        // stream cleanly (runPromise rejects with the squashed cause, like the old promise chain).
+        const adapter = new HostStreamAdapter()
+        const call: EffectTransportCall = {
+          dependencies: this.dependencies,
+          modelId: this.modelId,
+          sessionID: headers[SESSION_HEADER],
+          headerAgent: headers[AGENT_HEADER],
+          primary,
+          thoughtLevel: thinking.level,
+          signal,
+          prompt: options.prompt,
+          tools: toolSpecs(options.tools),
+        }
+        let finished = false
+        const emitNative = (event: Parameters<HostStreamAdapter["push"]>[0]) => {
+          const parts = adapter.push(event)
+          if (parts.some((part) => part.type === "finish")) finished = true
+          emit(parts)
+        }
+
+        // The ACP session pipeline is the custom Effect AI transport. Only this outer adapter remains AI SDK
+        // shaped because OpenCode's plugin boundary still requires LanguageModelV3.
         task = Effect.runPromise(
-          Effect.suspend(() =>
-            this.dependencies.run({
-              sessionID: headers[SESSION_HEADER],
-              primary,
-              modelId: this.modelId,
-              thoughtLevel: thinking.level,
-              headerAgent: headers[AGENT_HEADER],
-              prompt: options.prompt,
-              signal,
-              onUpdate: (update) => emit(converter.push(update)),
-            }),
-          ),
+          Stream.runForEach(streamEffectAi(options, call), (event) => Effect.sync(() => emitNative(event))),
         ).then(
-          (outcome) => {
-            emit([
-              ...converter.close(),
-              finishPart(outcome.result, { conversationId: outcome.acpSessionId, mode: outcome.mode }),
-            ])
-            if (!cancelled) controller.close()
+          () => {
+            if (!finished && !cancelled && !closed) {
+              emit([{ type: "error", error: new Error("vibe stream ended without a finish part") }, finishPart({ stopReason: "error" })])
+            }
+            close()
           },
           (error: unknown) => {
-            if (cancelled) return
-            emit(converter.close())
+            if (cancelled || closed) return
+            emit(adapter.close())
             if (signal.aborted) {
               // Stopped before Vibe took the prompt: end the step cleanly, like a cancelled prompt.
               emit([finishPart({ stopReason: "cancelled" })])
             } else {
-              emit([{ type: "error", error: friendlyError(error) }, finishPart({ stopReason: "error" })])
+              emit([{ type: "error", error: friendlyError(call.failure ?? error) }, finishPart({ stopReason: "error" })])
             }
-            controller.close()
+            close()
           },
         )
       },
@@ -216,6 +238,20 @@ export class VibeLanguageModel implements LanguageModelV3 {
     })
     return { stream }
   }
+}
+
+/** The host's function-tool schemas, unchanged, for the optional native-subagent bridge. */
+function toolSpecs(tools: LanguageModelV3CallOptions["tools"]): RunRequest["tools"] {
+  const specs: { name: string; description?: string; inputSchema?: unknown }[] = []
+  for (const tool of tools ?? []) {
+    if (tool.type !== "function" || tool.name.length === 0) continue
+    specs.push({
+      name: tool.name,
+      ...(tool.description ? { description: tool.description } : {}),
+      inputSchema: tool.inputSchema,
+    })
+  }
+  return specs
 }
 
 /** Short, actionable messages for the failures users actually hit. */

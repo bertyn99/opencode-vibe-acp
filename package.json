@@ -35,12 +35,17 @@
     "acp"
   ],
   "dependencies": {
+    "@opencode/ai": "2.6.6",
     "effect": "4.1.0"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.6.6",
+    "@opencode/schema": "^2.6.6"
   },
   "devDependencies": {
     "@ai-sdk/provider": "4.0.40",
-    "@opencode/plugin": "^2.6.5",
-    "@opencode/schema": "^2.6.5",
+    "@opencode/plugin": "^2.6.6",
+    "@opencode/schema": "^2.6.6",
     "@types/bun": "^1.5.0",
     "@types/node": "^24.0.0",
     "tsdown": "^0.23.11",

@@ -8,13 +8,59 @@ const SEPARATOR = "=============================================================
 
 type Line = { kind: " " | "-" | "+"; text: string }
 
+export interface PatchRegion {
+  oldText?: string | null
+  newText?: string | null
+  oldStart?: number
+  newStart?: number
+}
+
+export interface FilePatchDetails {
+  file: string
+  patch: string
+  additions: number
+  deletions: number
+  status: "added" | "deleted" | "modified"
+}
+
 /**
- * Unified diff of one changed region of one file, in the `Index:`/`---`/`+++`/`@@` form `git diff` writes, or
- * undefined when the region changed nothing. Vibe reports an edit as the old and new text of each changed region and
- * never as a patch, and OpenCode shows a tool result as its text, so the patch is written here: the transcript has no
- * other way to show what an edit changed. `oldStart`/`newStart` are the region's first line in the file, so the hunk
- * header carries real line numbers instead of always starting at 1.
+ * Unified diff of one file's changed regions, in the `Index:`/`---`/`+++`/`@@` form `git diff` writes, or undefined
+ * when every region changed nothing. Vibe reports an edit as the old and new text of each changed region and never as
+ * a patch. `oldStart`/`newStart` are each region's first line in the file, so hunk headers carry real line numbers.
  */
+export function filePatchDetails(file: string, regions: readonly PatchRegion[]): FilePatchDetails | undefined {
+  const bodies = regions.flatMap((region) => {
+    // Identical text is not a change; text that differs only in its trailing newline still is.
+    if (region.oldText === region.newText) return []
+    const before = lines(region.oldText)
+    const after = lines(region.newText)
+    if (!before && !after) return []
+    // A side with no line at all is the `-0,0` / `+0,0` form: it starts before the first line, not at it.
+    const body = hunk(
+      diff(before ?? [], after ?? []),
+      before?.length ? (region.oldStart ?? 1) : 0,
+      after?.length ? (region.newStart ?? 1) : 0,
+    )
+    return body ? [body] : []
+  })
+  if (bodies.length === 0) return undefined
+  let additions = 0
+  let deletions = 0
+  for (const body of bodies) {
+    for (const line of body.lines) {
+      if (line.kind === "+") additions++
+      else if (line.kind === "-") deletions++
+    }
+  }
+  const status = regions.every((region) => region.oldText === null || region.oldText === undefined)
+    ? "added"
+    : regions.every((region) => region.newText === null || region.newText === undefined)
+      ? "deleted"
+      : "modified"
+  return { file, patch: `${header(file)}${bodies.map(hunkText).join("")}`, additions, deletions, status }
+}
+
+/** Unified diff of one changed region; see `filePatchDetails` for the multi-region form. */
 export function filePatch(
   file: string,
   oldText: string | null | undefined,
@@ -22,15 +68,7 @@ export function filePatch(
   oldStart = 1,
   newStart = 1,
 ): string | undefined {
-  // Identical text is not a change; text that differs only in its trailing newline still is.
-  if (oldText === newText) return undefined
-  const before = lines(oldText)
-  const after = lines(newText)
-  if (!before && !after) return undefined
-  // A side with no line at all is the `-0,0` / `+0,0` form: it starts before the first line, not at it.
-  const body = hunk(diff(before ?? [], after ?? []), before?.length ? oldStart : 0, after?.length ? newStart : 0)
-  if (!body) return undefined
-  return `${header(file)}${hunkText(body)}`
+  return filePatchDetails(file, [{ oldText, newText, oldStart, newStart }])?.patch
 }
 
 /** A trailing newline ends the last line, it does not start an empty one. `undefined` is "the file is not there". */

@@ -1,4 +1,5 @@
 import { Effect } from "effect"
+import type { EditPresentationRegistry } from "./edit-presentation"
 import type { CatalogModel } from "./models"
 import { VibeRetryableError, type RunOutcome, type RunRequest } from "./sessions"
 
@@ -17,6 +18,10 @@ export interface Runtime {
   model(modelId: string): CatalogModel | undefined
   /** Records the context window Vibe reported for a model so the provider can show it. */
   learn(modelId: string, context: number): void
+  /** Whether this generation exposes OpenCode's native subagent tool through its bridge. */
+  delegation?(): boolean
+  /** This generation's edit-presentation registry, when the opt-in flag wrapped OpenCode's edit executor. */
+  editPresentations?(): EditPresentationRegistry | undefined
   dispose(): Effect.Effect<void>
   disposed(): boolean
 }

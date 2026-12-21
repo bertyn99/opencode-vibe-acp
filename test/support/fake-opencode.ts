@@ -4,7 +4,7 @@ import { join } from "node:path"
 import type { LanguageModelV3, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
-import type { AcpClient } from "../../src/acp/client"
+import type { AcpClient, AcpClientOptions } from "../../src/acp/client"
 import { createPlugin, runEffectPlugin, type McpServerLike, type VibeOptions } from "../../src/plugin"
 import { fakeClient, fakeEnv, primaryHeaders, run, type FakeEnv } from "../helpers"
 
@@ -82,6 +82,7 @@ export class FakeOpenCode {
   readonly options: VibeOptions
   readonly store: Map<string, unknown>
   readonly clients: AcpClient[] = []
+  readonly clientOptions: AcpClientOptions[] = []
   readonly providers = new Map<string, RegisteredProvider>()
   readonly commands = new Map<string, RecordedCommand>()
   readonly synthetics: RecordedSynthetic[] = []
@@ -342,6 +343,7 @@ export class FakeOpenCode {
   async load(): Promise<() => Promise<void>> {
     const plugin = createPlugin({
       createClient: (options) => {
+        this.clientOptions.push(options)
         const client = fakeClient(this.env, {
           cwd: options.cwd,
           permission: options.permission,
@@ -352,6 +354,7 @@ export class FakeOpenCode {
           onNotification: options.onNotification,
           onUpdate: options.onUpdate,
           onNotice: options.onNotice,
+          env: options.env,
           debug: options.debug,
           backoffMs: 1,
         })

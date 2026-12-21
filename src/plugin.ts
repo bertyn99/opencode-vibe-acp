@@ -14,6 +14,7 @@ import { ProcessTracker } from "./bridges/processes"
 import { RewindBridge } from "./bridges/rewind"
 import { createCatalog, discoverOnce, readCatalog, serializeCatalog } from "./catalog"
 import { filterMcpNoise } from "./context-hygiene"
+import { EditPresentationRegistry, wrapEditExecutor } from "./edit-presentation"
 import { readCatalogueLimits, readHiddenModels } from "./home-catalog"
 import { AGENT_HEADER, KIND_HEADER, PROVIDER_ID as MODEL_PROVIDER, SESSION_HEADER, VibeLanguageModel } from "./model"
 import { DEFAULT_CATALOG, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, toModel, type CatalogModel } from "./models"
@@ -21,6 +22,8 @@ import { probeCatalog, disambiguateNames } from "./probe"
 import { chmodSync, cpSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { SubagentBridge, subagentBridgeCommand } from "./bridges/subagent"
 import { install, peek, resolve, runtimeKey, type Runtime } from "./runtime"
 import { VibeRetryableError, VibeSessions } from "./sessions"
 import type { SessionRecord } from "./sync/decide"
@@ -122,6 +125,15 @@ export interface VibeOptions {
   agentModeMap?: Record<string, VibeMode>
   /** Opt-in client-delegated filesystem/terminal execution (trades off Vibe's built-in shell policy). Default: false. */
   delegateTools?: { fs?: boolean; terminal?: boolean }
+  /** Route Vibe delegation through OpenCode's native `subagent` tool, preserving its real child session. Default: true. */
+  delegateSubagents?: boolean
+  /**
+   * Render edits Vibe executed as OpenCode's native edit diff view instead of a markdown result. Opt-in
+   * (default false): a marked local `edit` call carries Vibe's diff as `metadata.files` through a wrapped
+   * executor that never touches disk. Marked calls bypass OpenCode's own permission prompt and file snapshot
+   * (Vibe's permission already ran), so OpenCode's rewind snapshots do not cover these edits.
+   */
+  editPresentations?: boolean
   /**
    * MCP server names to exclude when handing OpenCode's servers to vibe-acp. Use this for servers that
    * fail to connect or cause issues (e.g. the compaction-state race in vibe-acp's capability push).
@@ -154,6 +166,8 @@ export function readOptions(raw: PluginOptions | undefined): VibeOptions {
   if (options?.delegateTools && typeof options.delegateTools === "object") {
     result.delegateTools = { fs: options.delegateTools.fs === true, terminal: options.delegateTools.terminal === true }
   }
+  if (typeof options?.delegateSubagents === "boolean") result.delegateSubagents = options.delegateSubagents
+  if (typeof options?.editPresentations === "boolean") result.editPresentations = options.editPresentations
   if (Array.isArray(options?.skipMcpServers)) {
     result.skipMcpServers = options.skipMcpServers.filter((name): name is string => typeof name === "string")
   }
@@ -271,6 +285,35 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
       ? (message: string, data?: unknown) =>
           console.error(`[@yggdraz/opencode-vibe-acp] ${message}`, data === undefined ? "" : (JSON.stringify(data)?.slice(0, 300) ?? ""))
       : undefined
+    const editPresentations = options.editPresentations === true ? new EditPresentationRegistry() : undefined
+    if (editPresentations) {
+      yield* Effect.addFinalizer(() => Effect.sync(() => editPresentations.dispose()))
+      // The native view is fed by OpenCode's local edit execution path. Wrap only the executor: ordinary edit
+      // calls still use the host implementation, while marked presentation calls return Vibe's already-computed
+      // diff and never write the file a second time. Transform replays are idempotent in wrapEditExecutor.
+      if (ctx.tool) {
+        yield* ctx.tool
+          .transform((editor) => {
+            if (!editor.get("edit")) return
+            editor.update("edit", (tool) => {
+              tool.execute = wrapEditExecutor(editPresentations, tool.execute)
+            })
+            editPresentations.enable()
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.sync(() => debug?.("edit presentation transform registration failed", String(cause))),
+            ),
+          )
+      }
+    }
+    const subagentBridge = options.delegateSubagents !== false
+      ? yield* SubagentBridge.make({
+          script: fileURLToPath(new URL("./subagent-bridge.mjs", import.meta.url)),
+          command: subagentBridgeCommand(),
+          debug,
+        })
+      : undefined
 
     // Hand OpenCode's MCP servers (remote HTTP and local stdio) to vibe-acp in ACP wire format — accepted
     // on session/new and session/resume since vibe-acp 3.2 — so Vibe can call the same servers OpenCode would.
@@ -300,9 +343,17 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
     // throwaway conversations have no OpenCode session, so those fall back to a one-time auto-allow.
     let sessions!: VibeSessions
     const onPermission =
-      options.permission === "ask"
+      options.permission === "ask" || subagentBridge
         ? (request: PermissionRequest): Effect.Effect<PermissionOutcome, unknown> => {
             const opencodeId = sessions.opencodeSessionFor(request.sessionId)
+            // Admission to the private MCP transport is not authorization for the native tool. Let Vibe
+            // park the call; OpenCode authorizes the injected `subagent` call when it executes it.
+            if (opencodeId && subagentBridge?.ownsPermission(opencodeId, request.toolCall)) {
+              return Effect.succeed(choosePermission(request, "allow"))
+            }
+            if (options.permission !== "ask") {
+              return Effect.succeed(choosePermission(request, options.permission === "deny" ? "deny" : "allow"))
+            }
             if (!opencodeId) return Effect.succeed(choosePermission(request, "allow"))
             return ctx.permission
               .assert({
@@ -403,7 +454,12 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
         if (!ocId) return
         retryingBySession.delete(ocId)
         if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-          processTracker?.observe(ocId, update as ToolCallUpdate)
+          const call = update as ToolCallUpdate
+          // Mark the private transport before the session listener converts it. This also covers the
+          // run_typescript program carrying the bridged call, whose result cannot be promised to OpenCode
+          // before the parked host call has returned.
+          if (subagentBridge?.observeUpdate(ocId, call)) return
+          processTracker?.observe(ocId, call)
         }
       },
       onNotification: (method, params) =>
@@ -420,6 +476,9 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
           }
         }),
       cwd,
+      // Keep Vibe's own delegation out of the way when OpenCode owns the child session. This is scoped to
+      // the main client; the discovery probe must retain the user's normal configuration.
+      env: subagentBridge ? { ...process.env, VIBE_ENABLE_SUBAGENTS: "false" } : undefined,
       debug,
     })
     const probeClient = createClient({
@@ -477,6 +536,8 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
       {
         cwd,
         mcpServers,
+        subagentBridge,
+        editPresentations,
         debug,
         mode: options.mode,
         resolveInitialMode: (sessionID, headerAgent) => agentMode.initialModeFor(sessionID, headerAgent),
@@ -519,8 +580,10 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
         if (event.type === "session.deleted") {
           // Forward deletions to Vibe (ACP `session/delete`, vibe-acp 3.2.1+), so the Vibe-side
           // conversation does not linger after the OpenCode session is gone.
-          retryingBySession.delete(event.data.sessionID as string)
-          agentMode.clearSession(event.data.sessionID as string)
+          const sessionID = event.data.sessionID as string
+          retryingBySession.delete(sessionID)
+          agentMode.clearSession(sessionID)
+          yield* (subagentBridge?.failSession(sessionID, new Error("The OpenCode session was deleted")) ?? Effect.void)
           const acpId = yield* sessions
             .forget(event.data.sessionID as string)
             .pipe(Effect.catch((_: Error) => Effect.succeed(undefined)))
@@ -588,6 +651,8 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
       model: catalog.find,
       // The context window comes from `usage_update.size`; `toModel` reads it back on the next provider reload.
       learn: (modelId, context) => catalog.learn(modelId, context),
+      delegation: () => subagentBridge !== undefined && !disposed,
+      editPresentations: () => editPresentations,
       disposed: () => disposed,
       dispose: () =>
         Effect.gen(function* () {
@@ -642,6 +707,8 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
                 run: (request) => Effect.suspend(() => resolve(key).run(request)),
                 model: (id) => peek(key)?.model(id),
                 learn: (id, context) => peek(key)?.learn(id, context),
+                delegation: () => peek(key)?.delegation?.() ?? false,
+                editPresentations: () => peek(key)?.editPresentations?.(),
               }),
           }
         }),

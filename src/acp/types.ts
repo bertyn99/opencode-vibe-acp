@@ -86,6 +86,8 @@ export type ToolContent =
 export interface ToolMeta {
   tool_name?: string
   effect_kind?: string
+  /** Set by the client when a child session's call is projected into the parent stream (ACP subagents RFD). */
+  child_title?: string
 }
 
 /** `rawOutput` of an `execute` tool call. `output` is the untruncated form Vibe keeps alongside the clamped streams. */
@@ -402,8 +404,14 @@ export interface PermissionOption {
 
 export interface PermissionRequest {
   sessionId: string
-  /** Vibe sends only the id here, not the full tool call. */
-  toolCall?: { toolCallId?: string }
+  /** Vibe usually sends only the id; child-session projections can include the call metadata. */
+  toolCall?: {
+    toolCallId?: string
+    name?: string | null
+    kind?: string
+    rawInput?: unknown
+    _meta?: ToolMeta
+  }
   options?: PermissionOption[]
 }
 

@@ -1,5 +1,7 @@
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { ContentBlock } from "../acp/types"
+import { isEditPresentationId } from "../edit-presentation"
+import { isHostCallId } from "../host-calls"
 import { PLAN_CALL_PREFIX } from "./fingerprint"
 
 type UserMessage = Extract<LanguageModelV3Message, { role: "user" }>
@@ -126,22 +128,34 @@ export function renderHistory(messages: readonly LanguageModelV3Message[]) {
       const body = message.content.flatMap((part) => {
         if (part.type === "text") return [part.text]
         if (part.type === "tool-call") {
-          if (part.toolCallId.startsWith(PLAN_CALL_PREFIX)) return []
+          if (
+            part.toolCallId.startsWith(PLAN_CALL_PREFIX) ||
+            (isHostCallId(part.toolCallId) && !isEditPresentationId(part.toolCallId))
+          )
+            return []
           return [`(called tool ${part.toolName} with ${clip(typeof part.input === "string" ? part.input : JSON.stringify(part.input))})`]
         }
         if (part.type === "tool-result") {
-          if (part.toolCallId.startsWith(PLAN_CALL_PREFIX)) return []
+          if (part.toolCallId.startsWith(PLAN_CALL_PREFIX) || isHostCallId(part.toolCallId)) return []
           return [`(tool ${part.toolName} returned ${clip(outputText(part.output))})`]
         }
         if (part.type === "file") return [`[file: ${part.mediaType}]`]
         return []
       })
-      lines.push(`[assistant]\n${body.join("\n")}`)
+      const hostOnly =
+        body.length === 0 &&
+        message.content.some(
+          (part) => (part.type === "tool-call" || part.type === "tool-result") && isHostCallId(part.toolCallId),
+        )
+      if (!hostOnly) lines.push(`[assistant]\n${body.join("\n")}`)
       continue
     }
-    lines.push(
-      `[tool results]\n${message.content.map((part) => (part.type === "tool-result" ? `${part.toolName}: ${clip(outputText(part.output))}` : "(approval response)")).join("\n")}`,
-    )
+    const parts = message.content.filter((part) => part.type !== "tool-result" || !isHostCallId(part.toolCallId))
+    if (parts.length > 0) {
+      lines.push(
+        `[tool results]\n${parts.map((part) => (part.type === "tool-result" ? `${part.toolName}: ${clip(outputText(part.output))}` : "(approval response)")).join("\n")}`,
+      )
+    }
   }
   return keepRecent(lines)
 }

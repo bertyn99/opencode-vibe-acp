@@ -1,10 +1,11 @@
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
-import { Effect } from "effect"
+import { Deferred, Effect, Exit } from "effect"
 import type { AcpClient } from "./acp/client"
 import { contentText } from "./acp/content"
 import {
   AcpRpcError,
   SESSION_ENDED_CODE,
+  abortError,
   SESSION_OPEN_ELSEWHERE_CODE,
   type AcpMcpServer,
   type ConfigOption,
@@ -16,7 +17,10 @@ import {
   type SessionUpdate,
   type ToolCallUpdate,
 } from "./acp/types"
-import { toolIdentity } from "./convert"
+import { presentationIdentity, toolIdentity, type UpdateConverter } from "./convert"
+import { editErrorOutcome, isEditPresentationId, type EditPresentationRegistry } from "./edit-presentation"
+import type { SubagentBridge, SubagentContinuation, SubagentToolSpec, SubagentTurnHandle } from "./bridges/subagent"
+import { isHostCallId, type HostCall } from "./host-calls"
 import { MODE_CONFIG_ID, MODEL_CONFIG_ID, THINKING_CONFIG_ID, type CatalogModel } from "./models"
 import { modeOf, thinkingOf } from "./probe"
 import { decide, type Decision, type SessionRecord } from "./sync/decide"
@@ -41,8 +45,14 @@ export interface RunRequest {
   /** OpenCode agent active for this request (used to initialize Vibe approval policy on first turn). */
   headerAgent?: string
   prompt: LanguageModelV3Prompt
+  /** Converter position to carry into a continuation stream, when this request hands off at a host call. */
+  converter?: UpdateConverter
+  /** Function-tool schemas offered by OpenCode; the bridge advertises only its supported native tool. */
+  tools?: readonly SubagentToolSpec[]
   signal: AbortSignal
   onUpdate: (update: SessionUpdate) => void
+  /** Emits a call OpenCode must execute itself and closes the current stream at `tool-calls`. */
+  onHostCall?: (call: HostCall) => Effect.Effect<boolean, Error>
 }
 
 export type RunMode = "continue" | "reattached" | "fresh" | "throwaway"
@@ -62,6 +72,8 @@ export interface SessionsOptions {
   cwd: string
   /** MCP servers (HTTP and stdio) passed to vibe-acp on `session/new` and `session/resume` (vibe-acp 3.2+ accepts them). */
   mcpServers?: AcpMcpServer[]
+  /** Optional private bridge for OpenCode-native subagent calls. */
+  subagentBridge?: SubagentBridge
   /** Default Vibe session mode applied on new and resumed conversations (ask | accept-edits | smart-approve | auto-approve). */
   mode?: string
   /** Optional resolver for initial session mode (e.g. from AgentModeBridge). */
@@ -73,6 +85,8 @@ export interface SessionsOptions {
   onChatSession?: () => void
   /** Observes every tool call update of a primary turn (e.g. background process tracking). */
   onToolCall?: (sessionID: string, update: ToolCallUpdate) => void
+  /** Opt-in native edit presentations: opened per primary turn and settled at turn end so executors never hang. */
+  editPresentations?: EditPresentationRegistry
   /** Catalog entry of a base model; supplies the default thinking level to apply when none is selected. */
   catalog?: (modelId: string) => CatalogModel | undefined
 }
@@ -96,13 +110,56 @@ interface Live {
   mode?: string
   /** Tool calls already finished in this conversation, so a replayed transcript is not emitted twice. */
   done?: Set<string>
+  /** Whether the private bridge instruction was already sent on this live Vibe conversation. */
+  instructionSent?: boolean
+  /** The session opened before its host tool list was known; resume it once idle so MCP discovery sees that list. */
+  refreshMcp?: boolean
   timer?: ReturnType<typeof setTimeout>
+}
+
+interface ReplySnapshot {
+  readonly text: string
+  readonly tools: Map<string, ToolIdentity>
+  /** Index the completed reply occupies in a follow-up prompt's fingerprint groups. */
+  readonly groupIndex: number
+}
+
+interface Handoff {
+  readonly groupIndex: number
+  readonly hash: string
+  finalHash?: string
+}
+
+interface HandoffRebase {
+  readonly groupIndex: number
+  readonly handoffHash: string
+  readonly finalHash: string
+}
+
+/** The one Vibe turn shared by an original request and its OpenCode continuations. */
+interface ActiveTurn {
+  request: RunRequest
+  readonly deferred: Deferred.Deferred<RunOutcome, Error>
+  readonly abort: AbortController
+  readonly abortCleanups: Set<() => void>
+  /** Native Vibe calls by ACP id; `true` means a terminal update arrived. */
+  readonly nativeCalls: Map<string, boolean>
+  /** Updates produced after the current model stream handed off at a host call. */
+  readonly backlog: SessionUpdate[]
+  /** The visible reply accumulated by the ACP callback, used only to rebase a queued follow-up. */
+  snapshot?: () => ReplySnapshot
+  /** Partial replies visible at each host handoff; a follow-up may have been queued at any of them. */
+  readonly handoffs: Handoff[]
+  detached: boolean
+  finished: boolean
+  handle?: SubagentTurnHandle
 }
 
 const STORAGE_PREFIX = "session:"
 
 export class VibeSessions {
   private live = new Map<string, Live>()
+  private active = new Map<string, ActiveTurn>()
   private locks = new Map<string, Promise<unknown>>()
   private lastPromptMessage = new Map<string, string>()
 
@@ -114,7 +171,195 @@ export class VibeSessions {
 
   run(request: RunRequest): Effect.Effect<RunOutcome, Error> {
     if (!request.primary || !request.sessionID) return this.throwaway(request)
-    return this.serialized(request.sessionID, () => this.primary(request.sessionID!, request))
+    const sessionID = request.sessionID
+    const bridge = this.options.subagentBridge
+    if (!bridge) {
+      // A marked edit is a UI-only local call. OpenCode must ask for another step to persist its result, but Vibe
+      // already executed the edit and must not receive that transport round trip as a new prompt. A non-stop finish
+      // also keeps an otherwise empty absorption from entering OpenCode's EmptyResponse retry loop.
+      if (editPresentationResultIds(request.prompt).length > 0) return this.late(sessionID, request, "tool-calls")
+      return this.serialized(sessionID, () => this.primary(sessionID, request))
+    }
+    return Effect.gen({ self: this }, function* () {
+      // The host's tool list is session-scoped: a child can receive a narrower set than its parent.
+      yield* bridge.setTools(sessionID, request.tools)
+      const continuation = bridge.matchContinuation(sessionID, request.prompt)
+      // Claim a real subagent continuation before absorbing UI-only edit results; a mixed prompt must not strand it.
+      if (continuation) return yield* this.attach(sessionID, request, continuation)
+      if (editPresentationResultIds(request.prompt).length > 0) return yield* this.late(sessionID, request, "tool-calls")
+      // Only a request ending in a host result is a late continuation. A later user message is an ordinary
+      // follow-up, even though the replayed history still contains the host round trip.
+      if (hostResultIds(request.prompt).length > 0) return yield* this.late(sessionID, request)
+      // An ordinary user message is a new turn, not another transport for the parked call. Let the shared
+      // turn finish first; the continuation attaches without taking this lock, so this wait cannot deadlock it.
+      // Its prompt may have been snapshotted before the continuation arrived, so rebase that snapshot below.
+      const active = this.active.get(sessionID)
+      if (active && !active.finished) yield* awaitTurn(active, request.signal)
+      const rebase = handoffRebase(active, request)
+      return yield* this.serialized(sessionID, () => this.primary(sessionID, request, rebase))
+    })
+  }
+
+  /**
+   * Attaches a continuation to the still-running Vibe turn. No second ACP prompt is sent: resolving the parked MCP
+   * call lets the original prompt continue, and every attached request awaits the same Deferred outcome.
+   */
+  private attach(
+    sessionID: string,
+    request: RunRequest,
+    continuation: SubagentContinuation,
+  ): Effect.Effect<RunOutcome, Error> {
+    const bridge = this.options.subagentBridge
+    if (!bridge) return this.serialized(sessionID, () => this.primary(sessionID, request))
+    return Effect.gen({ self: this }, function* () {
+      const active = this.active.get(sessionID)
+      if (!active || active.finished) {
+        yield* bridge.failContinuation(continuation, new Error("The Vibe turn ended before the subagent result arrived"))
+        return yield* this.late(sessionID, request)
+      }
+      if (active.abort.signal.aborted || request.signal.aborted) {
+        yield* bridge.failContinuation(continuation, new Error("The Vibe turn was aborted before the subagent result arrived"))
+        return yield* this.late(sessionID, request)
+      }
+
+      // Claim the park before changing stream ownership. A duplicate result then becomes a quiet late request; it
+      // cannot rebind the active turn, strand its updates in the backlog, or resolve the park a second time.
+      const resolved = yield* bridge.resolveContinuation(continuation)
+      if (!resolved) {
+        yield* bridge.failContinuation(continuation, new Error("The subagent result did not match an injected call"))
+        return yield* this.late(sessionID, request)
+      }
+
+      // Carry converter position before the old stream's closure can emit anything else. The continuation gets a new
+      // converter from VibeLanguageModel, so adopting cannot mutate the handed-off stream's state.
+      if (request.converter && active.request.converter) request.converter.adopt(active.request.converter)
+      active.request = request
+      active.detached = false
+      const cleanup = this.linkAbort(active, request.signal)
+      return yield* Effect.gen({ self: this }, function* () {
+        if (active.abort.signal.aborted) {
+          active.detached = true
+          return yield* this.late(sessionID, request)
+        }
+        // Replay updates produced while no host stream was open before releasing another waiting host call.
+        for (const update of active.backlog.splice(0)) request.onUpdate(update)
+        // A call that waited for earlier native tools can now use this request's stream.
+        yield* bridge.releaseWaiting(sessionID)
+        const outcome = yield* awaitTurn(active, request.signal)
+        // A later continuation may have taken over after another host handoff. Only the current stream may deliver
+        // a steer carried after its result; an earlier stream simply shares the turn's outcome.
+        if (active.request === request && hasUserAfterLastToolMessage(request.prompt)) {
+          const rebase = handoffRebase(active, request)
+          return yield* this.serialized(sessionID, () => this.primary(sessionID, request, rebase))
+        }
+        return outcome
+      }).pipe(Effect.ensuring(Effect.sync(cleanup)))
+    })
+  }
+
+  /** A quiet outcome for a late host result; in particular, no fingerprint or prompt is created for it. */
+  private late(
+    sessionID: string,
+    request?: RunRequest,
+    stopReason: PromptResult["stopReason"] = "end_turn",
+  ): Effect.Effect<RunOutcome, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const active = this.active.get(sessionID)
+      if (request && active && (active.detached || active.finished)) {
+        if (request.converter && active.request.converter) request.converter.adopt(active.request.converter)
+        for (const update of active.backlog.splice(0)) request.onUpdate(update)
+      }
+      const record = yield* this.load(sessionID)
+      const live = this.live.get(sessionID)
+      return {
+        result: { stopReason },
+        mode: live || record ? ("continue" as const) : ("fresh" as const),
+        acpSessionId: live?.acpSessionId ?? record?.acpSessionId ?? "",
+        sent: [],
+        warnings: [],
+      }
+    })
+  }
+
+  /** Routes an ACP update to the stream that currently owns the shared turn. */
+  private deliverUpdate(active: ActiveTurn, update: SessionUpdate): void {
+    if (active.detached || active.finished) {
+      active.backlog.push(update)
+      return
+    }
+    active.request.onUpdate(update)
+  }
+
+  /** Links every request in a shared turn to one abort controller used by the original ACP prompt. */
+  private linkAbort(active: ActiveTurn, signal: AbortSignal): () => void {
+    const abort = () => active.abort.abort()
+    if (signal.aborted) {
+      abort()
+      return () => {}
+    }
+    signal.addEventListener("abort", abort, { once: true })
+    const cleanup = () => {
+      signal.removeEventListener("abort", abort)
+      active.abortCleanups.delete(cleanup)
+    }
+    active.abortCleanups.add(cleanup)
+    return cleanup
+  }
+
+  /** Emits a host call only when the current stream is live and all earlier native calls have settled. */
+  private emitHostCall(active: ActiveTurn, call: HostCall): Effect.Effect<boolean, Error> {
+    return Effect.suspend(() => {
+      if (active.finished || active.detached || this.openNative(active)) return Effect.succeed(false)
+      const emit = active.request.onHostCall
+      if (!emit) return Effect.fail(new Error("The active Vibe stream cannot carry an OpenCode host call"))
+      const snapshot = active.snapshot?.()
+      active.detached = true
+      return emit(call).pipe(
+        Effect.tap((injected) =>
+          Effect.sync(() => {
+            if (injected) {
+              if (snapshot) {
+                active.handoffs.push({
+                  groupIndex: snapshot.groupIndex,
+                  hash: assistantHash(snapshot.text, [...snapshot.tools.values()]),
+                })
+              }
+            } else {
+              active.detached = false
+            }
+          }),
+        ),
+      )
+    })
+  }
+
+  private openNative(active: ActiveTurn): boolean {
+    for (const settled of active.nativeCalls.values()) if (!settled) return true
+    return false
+  }
+
+  /** Runs the bridge's waiting-call release at the ACP callback boundary, after the terminal result was emitted. */
+  private releaseWaiting(sessionID: string): void {
+    const bridge = this.options.subagentBridge
+    if (!bridge) return
+    Effect.runCallback(bridge.releaseWaiting(sessionID), {
+      onExit: (exit) => {
+        if (Exit.isFailure(exit)) this.options.debug?.("subagent waiting-call release failed", String(exit.cause))
+      },
+    })
+  }
+
+  /** Adds the private per-OpenCode-session MCP descriptor without mutating the configured server list. */
+  private mcpServersFor(sessionID: string | undefined): AcpMcpServer[] {
+    const servers = [...(this.options.mcpServers ?? [])]
+    const descriptor = sessionID ? this.options.subagentBridge?.descriptor(sessionID) : undefined
+    if (descriptor) servers.push(descriptor)
+    return servers
+  }
+
+  private mcpListUnknown(sessionID: string | undefined): boolean {
+    const bridge = this.options.subagentBridge
+    return sessionID !== undefined && bridge !== undefined && !bridge.hasToolList(sessionID)
   }
 
   /** Records the latest OpenCode user message ID for `sessionID` (from `session.hook("prompt")`). */
@@ -170,7 +415,7 @@ export class VibeSessions {
         .request<{ sessionId?: string }>("session/fork", {
           sessionId: parent.acpSessionId,
           cwd: this.options.cwd,
-          mcpServers: this.options.mcpServers ?? [],
+          mcpServers: this.mcpServersFor(childID),
         })
         .pipe(Effect.catch((_: Error) => Effect.succeed(undefined)))
       if (!result?.sessionId) return yield* Effect.void
@@ -181,7 +426,12 @@ export class VibeSessions {
         cwd: this.options.cwd,
         history: [...parent.history],
       })
-      this.live.set(childID, { acpSessionId: result.sessionId, generation: this.client.generation, model: parent.model })
+      this.live.set(childID, {
+        acpSessionId: result.sessionId,
+        generation: this.client.generation,
+        model: parent.model,
+        refreshMcp: this.mcpListUnknown(childID),
+      })
     })
   }
 
@@ -319,7 +569,7 @@ export class VibeSessions {
           .request("session/load", {
             sessionId: live.acpSessionId,
             cwd: this.options.cwd,
-            mcpServers: this.options.mcpServers ?? [],
+            mcpServers: this.mcpServersFor(sessionID),
           })
           .pipe(
             Effect.map(() => ids),
@@ -351,9 +601,62 @@ export class VibeSessions {
     )
   }
 
-  private primary(sessionID: string, request: RunRequest): Effect.Effect<RunOutcome, Error> {
+  private primary(sessionID: string, request: RunRequest, rebase?: HandoffRebase): Effect.Effect<RunOutcome, Error> {
+    const bridge = this.options.subagentBridge
+    const presentations = this.options.editPresentations
+    presentations?.openSession(sessionID)
+    const settle = Effect.sync(() =>
+      presentations?.settleSession(sessionID, editErrorOutcome("The Vibe turn ended before the edit result arrived")),
+    )
+    if (!bridge) return this.primaryInner(sessionID, request, undefined, rebase).pipe(Effect.ensuring(settle))
     return Effect.gen({ self: this }, function* () {
-      const groups = fingerprint(request.prompt)
+      const active: ActiveTurn = {
+        request,
+        deferred: yield* Deferred.make<RunOutcome, Error>(),
+        abort: new AbortController(),
+        abortCleanups: new Set(),
+        nativeCalls: new Map(),
+        backlog: [],
+        handoffs: [],
+        detached: false,
+        finished: false,
+      }
+      this.active.set(sessionID, active)
+      this.linkAbort(active, request.signal)
+      active.handle = yield* bridge.registerTurn(sessionID, {
+        emit: (call) => this.emitHostCall(active, call),
+      })
+      return yield* this.primaryInner(sessionID, request, active, rebase).pipe(
+        Effect.onExit((exit) =>
+          Effect.gen({ self: this }, function* () {
+            active.finished = true
+            if (Exit.isFailure(exit)) {
+              yield* bridge.failTurn(sessionID, new Error("The Vibe turn ended before OpenCode returned the subagent result"))
+            }
+            Deferred.doneUnsafe(
+              active.deferred,
+              Exit.isSuccess(exit) ? Effect.succeed(exit.value) : Effect.failCause(exit.cause),
+            )
+            if (this.active.get(sessionID) === active) this.active.delete(sessionID)
+            for (const cleanup of [...active.abortCleanups]) cleanup()
+            active.abortCleanups.clear()
+            yield* (active.handle?.release ?? Effect.void)
+          }),
+        ),
+        Effect.ensuring(settle),
+      )
+    })
+  }
+
+  private primaryInner(
+    sessionID: string,
+    request: RunRequest,
+    active?: ActiveTurn,
+    rebase?: HandoffRebase,
+  ): Effect.Effect<RunOutcome, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const bridge = this.options.subagentBridge
+      const groups = rebaseGroups(fingerprint(request.prompt), rebase)
       const record = yield* this.load(sessionID)
       const compactedMatched = Boolean(
         record?.compactedSummary &&
@@ -367,7 +670,14 @@ export class VibeSessions {
       this.stopIdle(sessionID)
       return yield* Effect.gen({ self: this }, function* () {
         if (decision.kind === "continue" && record) {
-          const live = this.live.get(sessionID)
+          let live = this.live.get(sessionID)
+          // `session/load` and `session/resume` reuse an open session and ignore new MCP descriptors. A session opened
+          // before its tool list was known therefore resumes once, while idle, so discovery sees the now-known list.
+          if (live?.refreshMcp && bridge?.hasToolList(sessionID)) {
+            yield* this.close(live.acpSessionId)
+            if (this.live.get(sessionID) === live) this.live.delete(sessionID)
+            live = undefined
+          }
           // After a crash the generation only changes on the next spawn, so a dead process must not look usable.
           const usable =
             this.client.running && live?.acpSessionId === record.acpSessionId && live.generation === this.client.generation
@@ -396,7 +706,7 @@ export class VibeSessions {
         const previous = this.live.get(sessionID)
         const live = continuing
           ? previous!
-          : (yield* this.create(true, this.options.resolveInitialMode?.(sessionID, request.headerAgent), request))
+          : (yield* this.create(true, this.options.resolveInitialMode?.(sessionID, request.headerAgent), request, sessionID))
         if (!continuing) this.live.set(sessionID, live)
         const mode: RunMode = continuing ? (reattached ? "reattached" : "continue") : "fresh"
         const reason = decision.kind === "fresh" ? describeReason(record ? decision.reason : "no-record") : undefined
@@ -406,6 +716,9 @@ export class VibeSessions {
         let sent = false
         let engaged = false
         const tools = new Map<string, ToolIdentity>()
+        if (active) {
+          active.snapshot = () => ({ text, tools: new Map(tools), groupIndex: groups.length })
+        }
         const onUpdate = (update: SessionUpdate) => {
           engaged = true
           // vibe-acp 3.2.2 pushes config_option_update when org config or the catalog changes: keep the live
@@ -416,18 +729,34 @@ export class VibeSessions {
             if (typeof msgId === "string" && msgId) vibeEntryId = msgId
           }
           if (update.sessionUpdate === "agent_message_chunk") text += contentText((update as { content?: unknown }).content)
+          let release = false
           if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
             const call = update as ToolCallUpdate
+            // The private MCP call is only transport for the host call injected below. Its ACP announcement and
+            // result must not become a second OpenCode tool call or a Vibe history entry.
+            if (bridge?.observeUpdate(sessionID, call)) return
             if (call.toolCallId) {
               const done = (live.done ??= new Set())
               // Vibe replays the transcript on `session/load`; a call it already finished must not be streamed again.
               if (done.has(call.toolCallId)) return
-              if (call.status === "completed" || call.status === "failed") done.add(call.toolCallId)
-              if (!tools.has(call.toolCallId)) tools.set(call.toolCallId, toolIdentity(call))
+              const terminal = call.status === "completed" || call.status === "failed"
+              const wasSettled = active?.nativeCalls.get(call.toolCallId) === true
+              if (terminal) done.add(call.toolCallId)
+              if (active) active.nativeCalls.set(call.toolCallId, wasSettled || terminal)
+              if (!tools.has(call.toolCallId)) {
+                tools.set(
+                  call.toolCallId,
+                  presentationIdentity(call, sessionID, this.options.editPresentations) ?? toolIdentity(call),
+                )
+              }
+              release = terminal && !wasSettled
             }
             this.options.onToolCall?.(sessionID, call)
           }
-          request.onUpdate(update)
+          if (active) this.deliverUpdate(active, update)
+          else request.onUpdate(update)
+          // The native result is on the stream before a waiting host call can close it at `tool-calls`.
+          if (release) this.releaseWaiting(sessionID)
         }
 
         // A new conversation replaces the recorded one only once the turn reached Vibe; until then the old one stays.
@@ -469,10 +798,13 @@ export class VibeSessions {
             this.schedule(sessionID)
           })
 
+        const instruction = live.instructionSent ? undefined : bridge?.instruction(sessionID)
+        const promptBlocks = instruction ? [{ type: "text" as const, text: instruction }, ...rendered.blocks] : rendered.blocks
         const turn = Effect.gen({ self: this }, function* () {
           yield* this.applyConfig(live, request)
-          return yield* this.client.prompt(live.acpSessionId, rendered.blocks, onUpdate, request.signal, () => {
+          return yield* this.client.prompt(live.acpSessionId, promptBlocks, onUpdate, active?.abort.signal ?? request.signal, () => {
             sent = true
+            if (instruction) live.instructionSent = true
           })
         })
         const result = yield* turn.pipe(
@@ -492,7 +824,11 @@ export class VibeSessions {
         )
 
         const finished = result.stopReason === "end_turn" && (text.trim() !== "" || tools.size > 0)
-        yield* commit(finished ? assistantHash(text, [...tools.values()]) : ANY_REPLY)
+        const reply = finished ? assistantHash(text, [...tools.values()]) : ANY_REPLY
+        yield* commit(reply)
+        if (active && finished) {
+          for (const handoff of active.handoffs) handoff.finalHash = reply
+        }
         return { result, mode, reason, acpSessionId: live.acpSessionId, sent: rendered.blocks, warnings: rendered.warnings }
       }).pipe(Effect.ensuring(Effect.sync(() => this.schedule(sessionID))))
     })
@@ -510,12 +846,17 @@ export class VibeSessions {
     })
   }
 
-  private create(primary: boolean, initialMode?: string, seed?: Pick<RunRequest, "modelId" | "thoughtLevel">): Effect.Effect<Live, Error> {
+  private create(
+    primary: boolean,
+    initialMode?: string,
+    seed?: Pick<RunRequest, "modelId" | "thoughtLevel">,
+    sessionID?: string,
+  ): Effect.Effect<Live, Error> {
     return Effect.gen({ self: this }, function* () {
       // ACP v1: when the agent advertises `sessionCapabilities.options`, the initial model/thinking/mode go in
       // the `session/new` payload itself instead of follow-up `session/set_config_option` calls.
       const configOptions = this.initialConfigOptions(primary, initialMode, seed)
-      const setup = yield* this.client.request<SessionSetup>("session/new", { cwd: this.options.cwd, mcpServers: this.options.mcpServers ?? [], configOptions })
+      const setup = yield* this.client.request<SessionSetup>("session/new", { cwd: this.options.cwd, mcpServers: this.mcpServersFor(sessionID), configOptions })
       this.client.noteSessionSetup(setup.sessionId, setup)
       // Never let catalog bookkeeping break a request, and skip helper sessions.
       if (primary) {
@@ -532,6 +873,7 @@ export class VibeSessions {
         model: setup.configOptions?.find((option) => option.id === MODEL_CONFIG_ID)?.currentValue,
         level: thinkingOf(setup.configOptions)?.default,
         mode: modeOf(setup.configOptions) ?? setup.modes?.currentModeId,
+        refreshMcp: this.mcpListUnknown(sessionID),
       }
       const targetMode = initialMode ?? this.options.mode
       if (primary && targetMode && live.mode !== targetMode) {
@@ -603,7 +945,7 @@ export class VibeSessions {
         .request<Partial<SessionSetup>>("session/resume", {
           sessionId: record.acpSessionId,
           cwd: this.options.cwd,
-          mcpServers: this.options.mcpServers ?? [],
+          mcpServers: this.mcpServersFor(sessionID),
         })
         .pipe(
           Effect.map((setup) => ({ status: "ok" as const, setup })),
@@ -624,6 +966,7 @@ export class VibeSessions {
         model: setup?.configOptions?.find((option) => option.id === MODEL_CONFIG_ID)?.currentValue,
         level: thinkingOf(setup?.configOptions)?.default,
         mode: modeOf(setup?.configOptions) ?? setup?.modes?.currentModeId,
+        refreshMcp: this.mcpListUnknown(sessionID),
       }
       this.live.set(sessionID, live)
       const desiredMode = this.options.resolveInitialMode?.(sessionID) ?? this.options.mode
@@ -837,6 +1180,76 @@ function compactedPrefixMatches(prompt: LanguageModelV3Prompt, groups: readonly 
     .trim()
   const needle = summary.replace(/\s+/g, " ").trim()
   return needle.length > 0 && prefixText.includes(needle)
+}
+
+/** Waits for a shared turn without letting a cancelled waiter wedge behind a lost continuation. */
+function awaitTurn(active: ActiveTurn, signal: AbortSignal): Effect.Effect<RunOutcome, Error> {
+  if (signal.aborted) return Effect.fail(abortError())
+  const aborted = Effect.callback<never, Error>((resume) => {
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort)
+      resume(Effect.fail(abortError()))
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
+    if (signal.aborted) onAbort()
+    return Effect.sync(() => signal.removeEventListener("abort", onAbort))
+  })
+  return Effect.raceFirst(Deferred.await(active.deferred), aborted)
+}
+
+/** Rebase only the exact partial reply a queued follow-up captured at a host handoff. */
+function handoffRebase(active: ActiveTurn | undefined, request: RunRequest): HandoffRebase | undefined {
+  if (!active?.finished) return undefined
+  const groups = fingerprint(request.prompt)
+  for (const handoff of active.handoffs) {
+    if (handoff.finalHash === undefined || handoff.finalHash === handoff.hash) continue
+    const group = groups[handoff.groupIndex]
+    if (group?.role === "assistant" && group.hash === handoff.hash) {
+      return { groupIndex: handoff.groupIndex, handoffHash: handoff.hash, finalHash: handoff.finalHash }
+    }
+  }
+  return undefined
+}
+
+/** Return a new group array, leaving the caller's fingerprint and all unrelated groups untouched. */
+function rebaseGroups(groups: readonly Group[], rebase: HandoffRebase | undefined): Group[] {
+  if (!rebase) return [...groups]
+  const group = groups[rebase.groupIndex]
+  if (!group || group.role !== "assistant" || group.hash !== rebase.handoffHash) return [...groups]
+  return groups.map((candidate, index) =>
+    index === rebase.groupIndex ? { ...candidate, hash: rebase.finalHash } : candidate,
+  )
+}
+
+/** Whether a continuation also carries a user steer after the last tool-result message. */
+function hasUserAfterLastToolMessage(prompt: LanguageModelV3Prompt): boolean {
+  for (let index = prompt.length - 1; index >= 0; index--) {
+    if (prompt[index]!.role !== "tool") continue
+    return prompt.slice(index + 1).some((message) => message.role === "user")
+  }
+  return false
+}
+
+/** Marked edit results are absorbed without sending another prompt to Vibe. */
+function editPresentationResultIds(prompt: LanguageModelV3Prompt): string[] {
+  const last = prompt[prompt.length - 1]
+  if (!last || last.role !== "tool") return []
+  const ids: string[] = []
+  for (const part of last.content) {
+    if (part.type === "tool-result" && isEditPresentationId(part.toolCallId)) ids.push(part.toolCallId)
+  }
+  return ids
+}
+
+/** Host-call results are late only when the request's final message carries them. */
+function hostResultIds(prompt: LanguageModelV3Prompt): string[] {
+  const last = prompt[prompt.length - 1]
+  if (!last || last.role !== "tool") return []
+  const ids: string[] = []
+  for (const part of last.content) {
+    if (part.type === "tool-result" && isHostCallId(part.toolCallId)) ids.push(part.toolCallId)
+  }
+  return ids
 }
 
 function isRecord(value: unknown): value is SessionRecord {

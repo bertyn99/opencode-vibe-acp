@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto"
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { isEditPresentationId } from "../edit-presentation"
+import { isHostCallId } from "../host-calls"
 import { canonical } from "./canonical"
 
 export interface Group {
@@ -80,23 +82,41 @@ export function assistantText(message: Extract<LanguageModelV3Message, { role: "
 
 function assistantTools(message: Extract<LanguageModelV3Message, { role: "assistant" }>): ToolIdentity[] {
   return message.content.flatMap((part) =>
-    part.type === "tool-call" && !part.toolCallId.startsWith(PLAN_CALL_PREFIX)
+    part.type === "tool-call" &&
+      !part.toolCallId.startsWith(PLAN_CALL_PREFIX) &&
+      (!isHostCallId(part.toolCallId) || isEditPresentationId(part.toolCallId))
       ? [{ id: part.toolCallId, name: part.toolName, input: toolInput(part.input) }]
       : [],
   )
 }
 
 /** Client-executed tool results. Provider options are volatile (OpenCode adds them per target model), so they do not count. */
-function toolHash(message: Extract<LanguageModelV3Message, { role: "tool" }>) {
-  const parts = message.content.map((part) => {
-    if (part.type !== "tool-result") return ["approval", canonical({ ...part, providerOptions: undefined })]
+function toolHash(message: Extract<LanguageModelV3Message, { role: "tool" }>): string | undefined {
+  const parts: unknown[] = []
+  for (const part of message.content) {
+    if (part.type !== "tool-result") {
+      parts.push(["approval", canonical({ ...part, providerOptions: undefined })])
+      continue
+    }
+    // A host call is an OpenCode-side round trip, not a Vibe tool call. Its result must not
+    // become a new history group when the following ordinary prompt is fingerprinted.
+    if (isHostCallId(part.toolCallId)) continue
     const output: Record<string, unknown> = { ...part.output, providerOptions: undefined }
     if (part.output.type === "content") {
       output.value = part.output.value.map((item) => ({ ...item, providerOptions: undefined }))
     }
-    return ["result", part.toolCallId, part.toolName, canonical(output)]
-  })
-  return sha(JSON.stringify(["tool", parts]))
+    parts.push(["result", part.toolCallId, part.toolName, canonical(output)])
+  }
+  return parts.length > 0 ? sha(JSON.stringify(["tool", parts])) : undefined
+}
+
+/** A tool message containing only OpenCode host results is transport, not Vibe history. */
+function isHostResultMessage(message: LanguageModelV3Message): boolean {
+  return (
+    message.role === "tool" &&
+    message.content.length > 0 &&
+    message.content.every((part) => part.type === "tool-result" && isHostCallId(part.toolCallId))
+  )
 }
 
 /**
@@ -117,11 +137,14 @@ export function groups(prompt: LanguageModelV3Prompt): Group[] {
       const tools = assistantTools(message)
       let end = i + 1
       while (end < prompt.length) {
-        const next = prompt[end]!
-        if (next.role !== "assistant") break
+        let nextIndex = end
+        // A native host round trip splits OpenCode's assistant messages, but it is one Vibe reply.
+        while (nextIndex < prompt.length && isHostResultMessage(prompt[nextIndex]!)) nextIndex++
+        const next = prompt[nextIndex]
+        if (!next || next.role !== "assistant") break
         text += assistantText(next)
         tools.push(...assistantTools(next))
-        end++
+        end = nextIndex + 1
       }
       // A reply with nothing visible (only reasoning) is not a message we ever recorded.
       if (normalizeText(text) === "" && tools.length === 0) {
@@ -132,8 +155,10 @@ export function groups(prompt: LanguageModelV3Prompt): Group[] {
       i = end - 1
       continue
     }
-    // Tool-role messages only appear for client-executed tools, which vibe never asks for.
-    result.push({ hash: toolHash(message), role: "tool", start: i, end: i + 1 })
+    // Tool-role messages only appear for client-executed tools. Host-call results are
+    // OpenCode's continuation transport and are deliberately absent from Vibe's history.
+    const hash = toolHash(message)
+    if (hash !== undefined) result.push({ hash, role: "tool", start: i, end: i + 1 })
   }
   return result
 }
