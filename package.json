@@ -6,7 +6,7 @@
     "type": "git",
     "url": "git+https://github.com/bertyn99/opencode-vibe-acp.git"
   },
-  "version": "0.4.2",
+  "version": "0.4.4",
   "description": "OpenCode plugin to use your Mistral Vibe subscription over the official vibe ACP",
   "type": "module",
   "license": "MIT",
