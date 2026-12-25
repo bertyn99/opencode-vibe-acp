@@ -300,6 +300,121 @@ describe("plugin commands & events", () => {
     expect(denied.text).toContain("reject_once")
   })
 
+  test("permission: 'allow' never auto-approves an outside-workspace operation", async () => {
+    const opencode = host({ permission: "allow" })
+    await opencode.load()
+
+    const result = await opencode.ask("zai-glm-5-3", [user("script:permission-outside")], {
+      [KIND_HEADER]: "primary",
+      [SESSION_HEADER]: "ses_outside_allow",
+    })
+
+    expect(result.text).toContain("cancelled")
+    expect(result.text).not.toContain("allow_once_outside_workspace")
+    expect(opencode.permissionCalls).toHaveLength(0)
+  })
+
+  test("permission: 'ask' selects an outside-workspace grant only after OpenCode approves", async () => {
+    const opencode = host({ permission: "ask" })
+    await opencode.load()
+
+    const allowed = await opencode.ask("zai-glm-5-3", [user("script:permission-outside")], {
+      [KIND_HEADER]: "primary",
+      [SESSION_HEADER]: "ses_outside_ask",
+    })
+    expect(allowed.text).toContain("allow_once_outside_workspace")
+    expect(opencode.permissionCalls).toHaveLength(1)
+    expect(opencode.permissionCalls[0]!.sessionID).toBe("ses_outside_ask")
+
+    opencode.permissionHandler = async () => {
+      throw new Error("user denied")
+    }
+    const denied = await opencode.ask(
+      "zai-glm-5-3",
+      [user("script:permission-outside"), assistant(allowed.text), user("script:permission-outside")],
+      { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_outside_ask" },
+    )
+    expect(denied.text).toContain("reject_once")
+    expect(opencode.permissionCalls).toHaveLength(2)
+  })
+
+  test("permission: 'allow' fails closed for Vibe 3.2.9 outside-scope metadata", async () => {
+    const opencode = host({ permission: "allow" })
+    await opencode.load()
+
+    const result = await opencode.ask("zai-glm-5-3", [user("script:permission-outside-metadata")], {
+      [KIND_HEADER]: "primary",
+      [SESSION_HEADER]: "ses_outside_metadata_allow",
+    })
+
+    expect(result.text).toContain("cancelled")
+    expect(result.text).not.toContain("allow_once")
+    expect(opencode.permissionCalls).toHaveLength(0)
+  })
+
+  test("permission: 'ask' approves only allow_once for outside-scope metadata", async () => {
+    const opencode = host({ permission: "ask" })
+    await opencode.load()
+
+    const allowed = await opencode.ask("zai-glm-5-3", [user("script:permission-outside-metadata")], {
+      [KIND_HEADER]: "primary",
+      [SESSION_HEADER]: "ses_outside_metadata_ask",
+    })
+    expect(allowed.text).toContain('"optionId":"allow_once"')
+    expect(allowed.text).not.toContain("allow_session_exact")
+    expect(allowed.text).not.toContain("allow_permanent_exact")
+    expect(opencode.permissionCalls).toHaveLength(1)
+
+    opencode.permissionHandler = async () => {
+      throw new Error("user denied")
+    }
+    const denied = await opencode.ask(
+      "zai-glm-5-3",
+      [user("script:permission-outside-metadata"), assistant(allowed.text), user("script:permission-outside-metadata")],
+      { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_outside_metadata_ask" },
+    )
+    expect(denied.text).toContain("reject_once")
+    expect(opencode.permissionCalls).toHaveLength(2)
+  })
+
+  test("permission: 'allow' fails closed for command-scope outside writes", async () => {
+    const opencode = host({ permission: "allow" })
+    await opencode.load()
+
+    const result = await opencode.ask("zai-glm-5-3", [user("script:permission-outside-command")], {
+      [KIND_HEADER]: "primary",
+      [SESSION_HEADER]: "ses_outside_command_allow",
+    })
+
+    expect(result.text).toContain("cancelled")
+    expect(result.text).not.toContain("allow_once")
+    expect(opencode.permissionCalls).toHaveLength(0)
+  })
+
+  test("permission: 'ask' approves only allow_once for command-scope outside writes", async () => {
+    const opencode = host({ permission: "ask" })
+    await opencode.load()
+
+    const allowed = await opencode.ask("zai-glm-5-3", [user("script:permission-outside-command")], {
+      [KIND_HEADER]: "primary",
+      [SESSION_HEADER]: "ses_outside_command_ask",
+    })
+    expect(allowed.text).toContain('"optionId":"allow_once"')
+    expect(allowed.text).not.toContain("allow_always")
+    expect(opencode.permissionCalls).toHaveLength(1)
+
+    opencode.permissionHandler = async () => {
+      throw new Error("user denied")
+    }
+    const denied = await opencode.ask(
+      "zai-glm-5-3",
+      [user("script:permission-outside-command"), assistant(allowed.text), user("script:permission-outside-command")],
+      { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_outside_command_ask" },
+    )
+    expect(denied.text).toContain("reject_once")
+    expect(opencode.permissionCalls).toHaveLength(2)
+  })
+
   test("permission: 'deny' rejects tool permissions without prompting ctx.permission.assert", async () => {
     const opencode = host({ permission: "deny" })
     await opencode.load()

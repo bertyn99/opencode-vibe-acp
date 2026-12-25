@@ -90,19 +90,26 @@ describe("subagent sessions", () => {
     await opencode.load()
 
     const abort = new AbortController()
-    setTimeout(() => abort.abort(), 120)
-    const [parentHold, aborted] = await Promise.all([
-      opencode.ask("zai-glm-5-3", [user("script:hold")], {
-        [KIND_HEADER]: "primary",
-        [SESSION_HEADER]: "ses_parent",
-      }),
-      opencode.ask(
-        "zai-glm-5-3",
-        [user("script:slow")],
-        { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_sub_abort" },
-        abort.signal,
-      ),
-    ])
+    const parentPending = opencode.ask("zai-glm-5-3", [user("script:hold")], {
+      [KIND_HEADER]: "primary",
+      [SESSION_HEADER]: "ses_parent",
+    })
+    const childPending = opencode.ask(
+      "zai-glm-5-3",
+      [user("script:slow")],
+      { [KIND_HEADER]: "primary", [SESSION_HEADER]: "ses_sub_abort" },
+      abort.signal,
+    )
+    // A fixed delay can abort during session/new setup, before Vibe receives the child prompt.
+    for (
+      let i = 0;
+      i < 200 && !methods(opencode.env, "session/prompt").some((entry) => entry.params.prompt[0]?.text === "script:slow");
+      i++
+    ) {
+      await sleep(5)
+    }
+    abort.abort()
+    const [parentHold, aborted] = await Promise.all([parentPending, childPending])
     expect(parentHold.text).toBe("held")
     expect(aborted.text).toBe("partial")
     expect((aborted.finish as any).finishReason.unified).toBe("other")

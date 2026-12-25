@@ -6,7 +6,7 @@
     "type": "git",
     "url": "git+https://github.com/bertyn99/opencode-vibe-acp.git"
   },
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "OpenCode plugin to use your Mistral Vibe subscription over the official vibe ACP",
   "type": "module",
   "license": "MIT",
@@ -35,17 +35,17 @@
     "acp"
   ],
   "dependencies": {
-    "@opencode/ai": "2.6.6",
+    "@opencode/ai": "2.6.7",
     "effect": "4.1.0"
   },
   "peerDependencies": {
-    "@opencode/plugin": "^2.6.6",
-    "@opencode/schema": "^2.6.6"
+    "@opencode/plugin": "^2.6.7",
+    "@opencode/schema": "^2.6.7"
   },
   "devDependencies": {
     "@ai-sdk/provider": "4.0.40",
-    "@opencode/plugin": "^2.6.6",
-    "@opencode/schema": "^2.6.6",
+    "@opencode/plugin": "^2.6.7",
+    "@opencode/schema": "^2.6.7",
     "@types/bun": "^1.5.0",
     "@types/node": "^24.0.0",
     "tsdown": "^0.23.11",

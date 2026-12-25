@@ -94,8 +94,9 @@ export function mirrorProbeHome(): string | undefined {
 /** Plugin options, as written in `opencode.jsonc` (`{ "package": "...", "options": { ... } }`). */
 export interface VibeOptions {
   /**
-   * How to answer Vibe's permission requests: `allow` (default) auto-approves each one with a one-time
-   * approval, `deny` rejects them, `ask` routes them through OpenCode's own permission prompt.
+   * How to answer Vibe's permission requests: `allow` (default) auto-approves ordinary requests with a
+   * one-time approval, `deny` rejects them, `ask` routes them through OpenCode's own permission prompt.
+   * Outside-workspace grants always fail closed unless `ask` receives explicit OpenCode approval.
    */
   permission?: "allow" | "deny" | "ask"
   /** Default Vibe session mode applied on new and resumed conversations (ask | accept-edits | smart-approve | auto-approve). */
@@ -349,12 +350,14 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
             // Admission to the private MCP transport is not authorization for the native tool. Let Vibe
             // park the call; OpenCode authorizes the injected `subagent` call when it executes it.
             if (opencodeId && subagentBridge?.ownsPermission(opencodeId, request.toolCall)) {
-              return Effect.succeed(choosePermission(request, "allow"))
+              return Effect.succeed(choosePermission(request, "allow", false, cwd))
             }
             if (options.permission !== "ask") {
-              return Effect.succeed(choosePermission(request, options.permission === "deny" ? "deny" : "allow"))
+              return Effect.succeed(
+                choosePermission(request, options.permission === "deny" ? "deny" : "allow", false, cwd),
+              )
             }
-            if (!opencodeId) return Effect.succeed(choosePermission(request, "allow"))
+            if (!opencodeId) return Effect.succeed(choosePermission(request, "allow", false, cwd))
             return ctx.permission
               .assert({
                 sessionID: opencodeId,
@@ -363,10 +366,12 @@ function setupEffect(ctx: Plugin.Context, dependencies: PluginDependencies): Eff
                 metadata: { toolCall: request.toolCall ?? null, options: request.options ?? [] },
               } as never)
               .pipe(
-                Effect.map(() => choosePermission(request, "allow")),
+                // This is the only path allowed to select an outside-workspace grant: OpenCode just
+                // approved this exact request and its offered options.
+                Effect.map(() => choosePermission(request, "allow", true, cwd)),
                 // catchCause, not catch: a host that defects (e.g. Effect.promise rejecting) must still
                 // fail closed — the old try/catch around runPromise caught rejections from defects too.
-                Effect.catchCause(() => Effect.succeed(choosePermission(request, "deny"))),
+                Effect.catchCause(() => Effect.succeed(choosePermission(request, "deny", false, cwd))),
               )
           }
         : undefined

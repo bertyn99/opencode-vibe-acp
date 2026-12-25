@@ -26,6 +26,23 @@ let nextRequest = 1000
 
 /** Fault injection, re-read on every use so tests can flip it between requests. */
 const control = (): Record<string, any> => (CONTROL && existsSync(CONTROL) ? JSON.parse(readFileSync(CONTROL, "utf8")) : {})
+let sessionLogLevel: string | null = null
+let configLogLevel: string | null | undefined
+const logLevelChain = () => {
+  const config = configLogLevel === undefined ? (control().logLevel ?? "info") : configLogLevel
+  return {
+    session: sessionLogLevel,
+    env: null,
+    config,
+    effective: sessionLogLevel ?? config ?? "info",
+  }
+}
+const parseLogLevel = (value: unknown): string | null | undefined => {
+  if (value === null) return null
+  if (typeof value !== "string") return undefined
+  const level = value.toLowerCase()
+  return ["debug", "info", "warning", "error", "critical"].includes(level) ? level : undefined
+}
 const log = (entry: unknown) => LOG && appendFileSync(LOG, JSON.stringify(entry) + "\n")
 const save = () => STATE && writeFileSync(STATE, JSON.stringify(disk))
 const send = (message: unknown) => process.stdout.write(JSON.stringify(message) + "\n")
@@ -195,6 +212,15 @@ const toolCall = (status: string, extra: Record<string, unknown> = {}) => ({
 /** Vibe's usage: `inputTokens` already counts `cachedReadTokens`, and `totalTokens == inputTokens + outputTokens`. */
 const usage = () => ({ totalTokens: 105, inputTokens: 100, outputTokens: 5, cachedReadTokens: 50 })
 
+function loopIntervalSeconds(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined
+  const match = /^(\d+)([smhd])$/.exec(value.toLowerCase())
+  if (!match) return undefined
+  const unit = { s: 1, m: 60, h: 3600, d: 86_400 }[match[2] as "s" | "m" | "h" | "d"]
+  const seconds = Number(match[1]) * unit
+  return seconds >= 30 && seconds <= 365 * 86_400 ? seconds : undefined
+}
+
 async function prompt(id: unknown, params: any) {
   const sessionId: string = params.sessionId
   const conversation = live.get(sessionId)
@@ -346,6 +372,91 @@ async function prompt(id: unknown, params: any) {
           { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
           { optionId: "allow_always", name: "Allow for remainder of this session", kind: "allow_always" },
           { optionId: "allow_always_permanent", name: "Always allow", kind: "allow_always" },
+          { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+        ],
+      })
+      chunk(`permission:${JSON.stringify(response.result?.outcome ?? response.error)}`)
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    }
+    case "permission-outside": {
+      const response = await request("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: "call_outside_1" },
+        options: [
+          {
+            optionId: "allow_once_outside_workspace",
+            name: "Allow once (outside the workspace: /tmp/outside.txt)",
+            kind: "allow_once",
+          },
+          { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+        ],
+      })
+      chunk(`permission:${JSON.stringify(response.result?.outcome ?? response.error)}`)
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    }
+    case "permission-outside-metadata": {
+      const meta = {
+        required_permissions: [
+          {
+            scope: "outside_directory",
+            invocation_pattern: "/tmp/outside.txt",
+            session_pattern: "vibe-path:exact:/tmp/outside.txt",
+            label: "outside workdir (/tmp/outside.txt)",
+          },
+        ],
+      }
+      const response = await request("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: "call_outside_metadata_1" },
+        options: [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+          {
+            optionId: "allow_session_exact",
+            name: "Allow exact path for this session",
+            kind: "allow_always",
+            _meta: meta,
+          },
+          {
+            optionId: "allow_permanent_exact",
+            name: "Always allow exact path",
+            kind: "allow_always",
+            _meta: meta,
+          },
+          { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+        ],
+      })
+      chunk(`permission:${JSON.stringify(response.result?.outcome ?? response.error)}`)
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    }
+    case "permission-outside-command": {
+      const command = "printf 'outside\\n' > /tmp/outside.txt"
+      const meta = {
+        required_permissions: [
+          {
+            scope: "command_pattern",
+            invocation_pattern: command,
+            session_pattern: command,
+            label: "shell syntax requiring approval: redirection",
+          },
+        ],
+      }
+      const response = await request("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: "call_outside_command_1" },
+        options: [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+          {
+            optionId: "allow_always",
+            name: "Allow for remainder of this session (this exact command)",
+            kind: "allow_always",
+            _meta: meta,
+          },
+          {
+            optionId: "allow_always_permanent",
+            name: "Always allow (this exact command)",
+            kind: "allow_always",
+            _meta: meta,
+          },
           { optionId: "reject_once", name: "Deny", kind: "reject_once" },
         ],
       })
@@ -670,28 +781,86 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       })
     case "_identity/read":
       return reply(id, { email: "dev@example.com", name: "Dev User", organization: "Acme", workspace: "ws_1" })
-    case "_trust/status":
-      return reply(id, { status: (disk[params?.sessionId] as any)?.trusted ?? "untrusted", cwd: CWD })
-    case "_trust/decision":
-      if (disk[params?.sessionId]) (disk[params.sessionId] as any).trusted = params.decision
-      return reply(id, { status: params?.decision ?? "trusted", cwd: CWD })
+    case "_trust/status": {
+      const status = (disk[params?.sessionId] as any)?.trusted ?? "untrusted"
+      return reply(id, {
+        trust_status: status,
+        details: status === "untrusted" ? { cwd: CWD, availableDecisions: ["trust_cwd", "decline"] } : null,
+      })
+    }
+    case "_trust/decision": {
+      const target = disk[params?.sessionId] as any
+      if (!target) return fail(id, -32602, `Session not found: ${params?.sessionId}`)
+      if (!["trust_repo", "trust_cwd", "decline"].includes(params?.decision)) {
+        return fail(id, -32602, `Invalid workspace trust decision: ${params?.decision}`)
+      }
+      const status = params.decision === "decline" ? "untrusted" : "trusted"
+      target.trusted = status
+      save()
+      return reply(id, {
+        trust_status: status,
+        details: status === "untrusted" ? { cwd: CWD, availableDecisions: ["trust_cwd", "decline"] } : null,
+      })
+    }
     case "_loops/list":
       return reply(id, { loops: (disk[params?.sessionId] as any)?.loops ?? [] })
     case "_loops/create": {
       const target = disk[params?.sessionId] as any
-      if (target) {
-        target.loops = [...(target.loops ?? []), { id: "loop_1", prompt: params.prompt, intervalSeconds: params.intervalSeconds }]
+      if (!target) return fail(id, -32602, `Session not found: ${params?.sessionId}`)
+      const intervalSeconds = loopIntervalSeconds(params?.interval)
+      if (
+        intervalSeconds === undefined ||
+        typeof params?.prompt !== "string" ||
+        !params.prompt.trim() ||
+        params.prompt.startsWith("/")
+      ) {
+        return fail(id, -32602, "Invalid ACP loops request")
       }
-      return reply(id, { id: "loop_1" })
+      const loop = {
+        id: `loop_${(target.loops?.length ?? 0) + 1}`,
+        prompt: params.prompt,
+        intervalSeconds,
+        nextFireAt: Date.now() / 1000 + intervalSeconds,
+      }
+      target.loops = [...(target.loops ?? []), loop]
+      save()
+      return reply(id, { loop })
     }
-    case "_loops/delete":
-    case "_loops/clear":
-      if (disk[params?.sessionId]) (disk[params.sessionId] as any).loops = []
-      return reply(id, {})
+    case "_loops/delete": {
+      const target = disk[params?.sessionId] as any
+      const loop = (target?.loops ?? []).find((entry: any) => entry.id === params?.loopId)
+      if (!target || !loop) return fail(id, -32602, `Loop not found: ${params?.loopId}`)
+      target.loops = target.loops.filter((entry: any) => entry.id !== params.loopId)
+      save()
+      return reply(id, { loop })
+    }
+    case "_loops/clear": {
+      const target = disk[params?.sessionId] as any
+      const count = target?.loops?.length ?? 0
+      if (target) {
+        target.loops = []
+        save()
+      }
+      return reply(id, { count })
+    }
     case "_logLevel/read":
-      return reply(id, { level: control().logLevel ?? "info", sessionOverride: null })
-    case "_logLevel/write":
-      return reply(id, { level: params?.level ?? "debug", sessionOverride: params?.sessionOverride ?? null })
+      return reply(id, logLevelChain())
+    case "_logLevel/write": {
+      if (typeof params?.sessionId !== "string" || !params.sessionId) {
+        return fail(id, -32602, "Invalid ACP log level write request: sessionId is required")
+      }
+      if (Object.hasOwn(params, "sessionOverride")) {
+        const level = parseLogLevel(params.sessionOverride)
+        if (level === undefined) return fail(id, -32602, "Invalid session log level")
+        sessionLogLevel = level
+      }
+      if (Object.hasOwn(params, "configLevel")) {
+        const level = parseLogLevel(params.configLevel)
+        if (level === undefined) return fail(id, -32602, "Invalid config log level")
+        configLogLevel = level
+      }
+      return reply(id, logLevelChain())
+    }
     case "_rewind/to": {
       const c = live.get(params?.sessionId) ?? disk[params?.sessionId]
       if (!c) return fail(id, -32602, `Session not found: ${params?.sessionId}`)

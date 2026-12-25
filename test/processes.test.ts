@@ -388,6 +388,7 @@ describe("selectProcess", () => {
 // ---------------------------------------------------------------------------
 
 describe("ProcessTracker.kill", () => {
+  const quotedPython = 'python3 -c import time; print("VIBE_STANDALONE_TEST", flush=True); time.sleep(180)'
   /** Process table: vibe-acp child is pid 1000; its descendants form the tree below. */
   const procTable: ProcessRow[] = [
     { pid: 1000, ppid: 1, args: "vibe-acp" },
@@ -396,7 +397,9 @@ describe("ProcessTracker.kill", () => {
     { pid: 1003, ppid: 1002, args: "node nuxt-worker" },
     { pid: 1004, ppid: 1000, args: "sh -c bun test --watch" },
     { pid: 1005, ppid: 1004, args: "bun test --watch" },
+    { pid: 1006, ppid: 1000, args: quotedPython },
     { pid: 2000, ppid: 1, args: "unrelated-process nuxt dev" }, // not a descendant of 1000
+    { pid: 2001, ppid: 1, args: quotedPython }, // same command, but outside the vibe-acp tree
   ]
 
   function killTracker(signalLog: { pid: number; sig: string }[] = []) {
@@ -427,6 +430,26 @@ describe("ProcessTracker.kill", () => {
     expect(report).toContain("SIGTERM")
     expect(tracker.list("ses_1")[0]!.status).toBe("stopped")
     expect(notifications.some((n) => n.text.includes("stopped by /vibe-process-kill"))).toBe(true)
+  })
+
+  it("matches shell-quoted commands without signaling an unrelated identical process", async () => {
+    const signalLog: { pid: number; sig: string }[] = []
+    const { tracker } = killTracker(signalLog)
+    trackStart(
+      tracker,
+      "ses_1",
+      "call_1",
+      `python3 -c 'import time; print("VIBE_STANDALONE_TEST", flush=True); time.sleep(180)'`,
+      "process-quoted",
+    )
+
+    const report = await runEffect(tracker.kill("ses_1", "1"))
+
+    const termed = signalLog.filter((s) => s.sig === "SIGTERM").map((s) => s.pid)
+    expect(termed).toEqual([1006])
+    expect(termed).not.toContain(1000)
+    expect(termed).not.toContain(2001)
+    expect(report).toContain("pids 1006")
   })
 
   it("kills by command substring", async () => {

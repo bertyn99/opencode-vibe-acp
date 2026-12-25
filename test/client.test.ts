@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "vitest"
+import { readFileSync } from "node:fs"
 import { AcpClient, choosePermission } from "../src/acp/client"
 import { AcpRpcError, type SessionUpdate } from "../src/acp/types"
 import { fakeClient, fakeEnv, methods, received, runEffect } from "./helpers"
@@ -34,6 +35,16 @@ describe("AcpClient", () => {
     expect(result).toMatchObject({ stopReason: "end_turn", usage: { inputTokens: 100 } })
     const init = methods(env, "initialize")[0]
     expect(init.params.clientCapabilities).toEqual({})
+  })
+
+  test("initialize reports the current package version", async () => {
+    const env = fakeEnv()
+    await runEffect(make(env).start())
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }
+    expect(methods(env, "initialize")[0]?.params.clientInfo).toEqual({
+      name: "@yggdraz/opencode-vibe-acp",
+      version: pkg.version,
+    })
   })
 
   test("auto-allow picks allow_once, never a standing approval", async () => {
@@ -169,6 +180,113 @@ describe("choosePermission", () => {
       outcome: "selected",
       optionId: "allow_session_exact",
     })
+  })
+  test("3.2.8 outside-workspace grants require explicit interactive approval", () => {
+    const outside = [
+      { optionId: "allow_once_outside_workspace", kind: "allow_once" },
+      { optionId: "reject_once", kind: "reject_once" },
+    ]
+    expect(choosePermission({ sessionId: "s", options: outside }, "allow")).toEqual({ outcome: "cancelled" })
+    expect(choosePermission({ sessionId: "s", options: outside }, "allow", true)).toEqual({
+      outcome: "selected",
+      optionId: "allow_once_outside_workspace",
+    })
+    expect(choosePermission({ sessionId: "s", options: outside }, "deny")).toEqual({
+      outcome: "selected",
+      optionId: "reject_once",
+    })
+  })
+  test("3.2.9 outside-scope metadata fails closed and never selects a standing grant", () => {
+    const meta = {
+      required_permissions: [
+        {
+          scope: "outside_directory",
+          invocation_pattern: "/tmp/outside.txt",
+          session_pattern: "vibe-path:exact:/tmp/outside.txt",
+          label: "outside workdir (/tmp/outside.txt)",
+        },
+      ],
+    }
+    const outside = [
+      { optionId: "allow_once", kind: "allow_once" },
+      { optionId: "allow_session_exact", kind: "allow_always", _meta: meta },
+      { optionId: "allow_permanent_exact", kind: "allow_always", _meta: meta },
+      { optionId: "reject_once", kind: "reject_once" },
+    ]
+    expect(choosePermission({ sessionId: "s", options: outside }, "allow")).toEqual({ outcome: "cancelled" })
+    expect(choosePermission({ sessionId: "s", options: outside }, "allow", true)).toEqual({
+      outcome: "selected",
+      optionId: "allow_once",
+    })
+    expect(choosePermission({ sessionId: "s", options: outside }, "deny")).toEqual({
+      outcome: "selected",
+      optionId: "reject_once",
+    })
+    expect(choosePermission({ sessionId: "s", options: outside.slice(1) }, "allow", true)).toEqual({
+      outcome: "cancelled",
+    })
+  })
+  test("3.2.9 command-scope outside writes fail closed with workspace context", () => {
+    const commandOptions = (command: string) => {
+      const meta = {
+        required_permissions: [
+          {
+            scope: "command_pattern",
+            invocation_pattern: command,
+            session_pattern: command,
+            label: "shell syntax requiring approval: redirection",
+          },
+        ],
+      }
+      return [
+        { optionId: "allow_once", kind: "allow_once" },
+        { optionId: "allow_always", kind: "allow_always", _meta: meta },
+        { optionId: "allow_always_permanent", kind: "allow_always", _meta: meta },
+        { optionId: "reject_once", kind: "reject_once" },
+      ]
+    }
+    const cwd = "/tmp/workspace"
+    const outside = commandOptions("printf 'outside\\n' > /tmp/outside.txt")
+    expect(choosePermission({ sessionId: "s", options: outside }, "allow", false, cwd)).toEqual({
+      outcome: "cancelled",
+    })
+    expect(choosePermission({ sessionId: "s", options: outside }, "allow", true, cwd)).toEqual({
+      outcome: "selected",
+      optionId: "allow_once",
+    })
+    expect(choosePermission({ sessionId: "s", options: outside }, "deny", false, cwd)).toEqual({
+      outcome: "selected",
+      optionId: "reject_once",
+    })
+    expect(
+      choosePermission(
+        { sessionId: "s", options: commandOptions("printf 'inside\\n' > /tmp/workspace/result.txt") },
+        "allow",
+        false,
+        cwd,
+      ),
+    ).toEqual({ outcome: "selected", optionId: "allow_once" })
+    expect(
+      choosePermission({ sessionId: "s", options: commandOptions("printf x > ../outside.txt") }, "allow", false, cwd),
+    ).toEqual({ outcome: "cancelled" })
+    expect(
+      choosePermission({ sessionId: "s", options: commandOptions("curl https://example.com") }, "allow", false, cwd),
+    ).toEqual({ outcome: "selected", optionId: "allow_once" })
+    expect(
+      choosePermission(
+        {
+          sessionId: "s",
+          toolCall: { rawInput: { command: "printf x > /tmp/outside.txt" } },
+          options: [
+            { optionId: "allow_once", kind: "allow_once" },
+            { optionId: "reject_once", kind: "reject_once" },
+          ],
+        },
+        "allow",
+        false,
+        cwd,
+      ),
+    ).toEqual({ outcome: "cancelled" })
   })
   test("deny picks a reject option, cancelled when none", () => {
     expect(choosePermission({ sessionId: "s", options }, "deny")).toEqual({ outcome: "selected", optionId: "no" })

@@ -5,6 +5,8 @@ import {
   type AccountReadResult,
   type IdentityReadResult,
   type LogLevelResult,
+  type LoopsCreateResult,
+  type LoopsListResult,
   type TrustStatusResult,
 } from "../acp/types"
 import type { VibeSessions } from "../sessions"
@@ -36,6 +38,8 @@ export interface CommandBridgeDeps {
 }
 
 const VALID_MODES = ["ask", "accept-edits", "smart-approve", "auto-approve"] as const
+const VALID_LOG_LEVELS = new Set(["debug", "info", "warning", "error", "critical"])
+const LOG_LEVEL_USAGE = "usage: /vibe-loglevel [debug|info|warning|error|critical|clear]"
 
 export function registerVibeCommands(editor: CommandEditorLike, deps: CommandBridgeDeps) {
   const { client, sessions, synthetic } = deps
@@ -181,16 +185,19 @@ export function registerVibeCommands(editor: CommandEditorLike, deps: CommandBri
         const arg = promptArgs(input.prompt, "vibe-trust").toLowerCase()
         const message = yield* Effect.gen(function* () {
           if (arg === "trust" || arg === "untrust" || arg === "trusted" || arg === "untrusted") {
-            const decision = arg.startsWith("trust") ? "trusted" : "untrusted"
+            const trust = arg === "trust" || arg === "trusted"
             const sessionId = yield* sessions.resolveLive(input.sessionID)
             if (!sessionId) return "no vibe conversation for this session yet"
-            const result = yield* client.request<TrustStatusResult>("_trust/decision", { sessionId, decision })
-            return `vibe trust: ${result.status ?? decision} (${result.cwd ?? ""})`
+            const result = yield* client.request<TrustStatusResult>("_trust/decision", {
+              sessionId,
+              decision: trust ? "trust_cwd" : "decline",
+            })
+            return formatTrustStatus(result, trust ? "trusted" : "untrusted")
           }
           const result = yield* sessions.withSessionId(input.sessionID, (sessionId) =>
             client.request<TrustStatusResult>("_trust/status", { sessionId }),
           )
-          return `vibe trust: ${result.status ?? "unknown"} (${result.cwd ?? ""})`
+          return formatTrustStatus(result, "unknown")
         }).pipe(Effect.catch((error: Error) => Effect.succeed(`vibe trust failed: ${formatError(error)}`)))
         yield* reply(input.sessionID, message)
       }),
@@ -213,7 +220,7 @@ export function registerVibeCommands(editor: CommandEditorLike, deps: CommandBri
 
   editor.add({
     name: "vibe-loops",
-    description: "Manage Vibe scheduled prompt loops ([list|create <prompt>|delete <id>|clear])",
+    description: "Manage Vibe scheduled prompt loops ([list|create <interval> <prompt>|delete <id>|clear])",
     execute: (input) =>
       Effect.gen(function* () {
         const arg = promptArgs(input.prompt, "vibe-loops")
@@ -229,14 +236,19 @@ export function registerVibeCommands(editor: CommandEditorLike, deps: CommandBri
             yield* client.request("_loops/delete", { sessionId, loopId: rest[0] })
             return `deleted vibe loop ${rest[0]}`
           }
-          if (sub === "create" && rest.length > 0) {
-            const created = yield* client.request<{ id?: string }>("_loops/create", {
+          if (sub === "create") {
+            const [interval, ...promptParts] = rest
+            if (!interval || promptParts.length === 0) {
+              return "usage: /vibe-loops create <interval> <prompt> (for example: 10m check tests)"
+            }
+            const created = yield* client.request<LoopsCreateResult>("_loops/create", {
               sessionId,
-              prompt: rest.join(" "),
+              interval,
+              prompt: promptParts.join(" "),
             })
-            return `created vibe loop ${created?.id ?? ""}`.trim()
+            return `created vibe loop ${created?.loop?.id ?? ""}`.trim()
           }
-          const listed = yield* client.request<{ loops?: unknown[] }>("_loops/list", { sessionId })
+          const listed = yield* client.request<LoopsListResult>("_loops/list", { sessionId })
           const count = listed?.loops?.length ?? 0
           return count === 0 ? "no active vibe loops" : `vibe loops (${count}): ${JSON.stringify(listed.loops)}`
         }).pipe(Effect.catch((error: Error) => Effect.succeed(`vibe loops failed: ${formatError(error)}`)))
@@ -246,21 +258,23 @@ export function registerVibeCommands(editor: CommandEditorLike, deps: CommandBri
 
   editor.add({
     name: "vibe-loglevel",
-    description: "Inspect or set Vibe ACP log level ([debug|info|warning|error])",
+    description: "Inspect or set this Vibe ACP process's log level ([debug|info|warning|error|critical|clear])",
     execute: (input) =>
       Effect.gen(function* () {
-        const arg = promptArgs(input.prompt, "vibe-loglevel")
+        const arg = promptArgs(input.prompt, "vibe-loglevel").toLowerCase()
         const message = yield* Effect.gen(function* () {
           if (arg) {
+            if (arg !== "clear" && !VALID_LOG_LEVELS.has(arg)) return LOG_LEVEL_USAGE
             const sessionId = yield* sessions.resolveLive(input.sessionID)
+            if (!sessionId) return "no vibe conversation for this session yet"
             const res = yield* client.request<LogLevelResult>("_logLevel/write", {
-              ...(sessionId ? { sessionId } : {}),
-              level: arg,
+              sessionId,
+              sessionOverride: arg === "clear" ? null : arg,
             })
-            return `vibe log level: ${res.level ?? arg}`
+            return formatLogLevel(res)
           }
           const res = yield* client.request<LogLevelResult>("_logLevel/read", {})
-          return `vibe log level: ${res.level ?? "unknown"}`
+          return formatLogLevel(res)
         }).pipe(Effect.catch((error: Error) => Effect.succeed(`vibe loglevel failed: ${formatError(error)}`)))
         yield* reply(input.sessionID, message)
       }),
@@ -328,6 +342,21 @@ function promptArgs(prompt: string | { text: string } | undefined, commandName: 
   const prefix = `/${commandName}`
   if (raw.startsWith(prefix)) return raw.slice(prefix.length).trim()
   return raw
+}
+
+function formatTrustStatus(result: TrustStatusResult, fallback: string): string {
+  const status = result.trust_status ?? fallback
+  const cwd = result.details?.cwd
+  return `vibe trust: ${status}${cwd ? ` (${cwd})` : ""}`
+}
+
+function formatLogLevel(result: LogLevelResult): string {
+  const tiers = [
+    result.session ? `session: ${result.session}` : undefined,
+    result.env ? `env: ${result.env}` : undefined,
+    result.config ? `config: ${result.config}` : undefined,
+  ].filter(Boolean)
+  return `vibe log level: ${result.effective ?? "unknown"}${tiers.length > 0 ? ` (${tiers.join(", ")})` : ""}`
 }
 
 function formatAccountUsage(account: AccountReadResult): string {

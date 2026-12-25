@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process"
+import { posix, win32 } from "node:path"
 import { Cause, Deferred, Effect, Exit, Scope, Semaphore } from "effect"
 import {
   AcpClientError,
@@ -524,10 +525,10 @@ export class AcpClient {
         this.runHandler(
           handler,
           answer,
-          () => answer(choosePermission(request, fallback)),
+          () => answer(choosePermission(request, fallback, false, this.options.cwd)),
         )
       } else {
-        answer(choosePermission(request, fallback))
+        answer(choosePermission(request, fallback, false, this.options.cwd))
       }
       return
     }
@@ -648,12 +649,50 @@ export class AcpClient {
   }
 }
 
+function requiredPermissions(options: PermissionOption[]): Record<string, unknown>[] {
+  return options.flatMap((option) => {
+    const required = option._meta?.required_permissions
+    if (!Array.isArray(required)) return []
+    return required.filter(
+      (permission): permission is Record<string, unknown> => permission !== null && typeof permission === "object",
+    )
+  })
+}
+
+function pathOutsideWorkspace(candidate: string, cwd: string): boolean {
+  const api = win32.isAbsolute(cwd) ? win32 : posix
+  const resolvedCwd = api.resolve(cwd)
+  const relative = api.relative(resolvedCwd, api.resolve(resolvedCwd, candidate))
+  return relative === ".." || relative.startsWith(`..${api.sep}`) || api.isAbsolute(relative)
+}
+
+function commandOutsideWorkspace(command: string, cwd: string): boolean {
+  const patterns = [
+    /(^|[\s"'`=<> (])(\/[^\s"'`=<>|;&)]+)/g,
+    /(^|[\s"'`=<> (])([A-Za-z]:[\\/][^\s"'`=<>|;&)]+|\\\\[^\s"'`=<>|;&)]+)/g,
+    /(^|[\s"'`=<> (])((?:\.{1,2}[\\/])+[^\s"'`=<>|;&)]*)/g,
+  ]
+  for (const pattern of patterns) {
+    for (const match of command.matchAll(pattern)) {
+      const candidate = match[2]
+      if (candidate && pathOutsideWorkspace(candidate, cwd)) return true
+    }
+  }
+  return false
+}
+
 /**
  * Picks the permission outcome. Exported for tests.
  * Approval is deliberately one-time: permanent grants write standing approval into the user's Vibe
- * config, which a plugin that auto-answers every request must never select.
+ * config, which a plugin that auto-answers every request must never select. Outside-workspace grants
+ * also fail closed unless the interactive `ask` path explicitly opts in after OpenCode approves the request.
  */
-export function choosePermission(request: PermissionRequest, mode: "allow" | "deny"): PermissionOutcome {
+export function choosePermission(
+  request: PermissionRequest,
+  mode: "allow" | "deny",
+  allowOutsideWorkspace = false,
+  workspaceCwd?: string,
+): PermissionOutcome {
   const options = request.options ?? []
   const find = (...kinds: string[]): PermissionOption | undefined => {
     for (const kind of kinds) {
@@ -666,6 +705,33 @@ export function choosePermission(request: PermissionRequest, mode: "allow" | "de
     options.find((option) => option.optionId === "allow_once") ??
     find("allow_once") ??
     options.find((option) => option.kind === "allow_always" && !option.optionId.includes("permanent"))
+  const outsideOption = options.find((option) => option.optionId === "allow_once_outside_workspace")
+  const required = requiredPermissions(options)
+  // Vibe 3.2.9 can describe an outside path on the session/permanent options while the actual
+  // one-time choice remains plain `allow_once`. The metadata describes the whole request.
+  const outsideMetadata = required.some((permission) => permission.scope === "outside_directory")
+  const commands = required.flatMap((permission) =>
+    permission.scope === "command_pattern" && typeof permission.invocation_pattern === "string"
+      ? [permission.invocation_pattern]
+      : [],
+  )
+  const rawInput = request.toolCall?.rawInput
+  if (rawInput !== null && typeof rawInput === "object") {
+    const command = (rawInput as Record<string, unknown>).command
+    if (typeof command === "string") commands.push(command)
+  }
+  // Shell writes can arrive as a command pattern before Vibe emits a separate outside_directory
+  // request. Check their paths against this client's workspace instead of auto-approving the write.
+  const outsideCommand =
+    workspaceCwd !== undefined && commands.some((command) => commandOutsideWorkspace(command, workspaceCwd))
+  if (mode === "allow" && (outsideOption || outsideMetadata || outsideCommand)) {
+    if (!allowOutsideWorkspace) return { outcome: "cancelled" }
+    const choice =
+      outsideOption ??
+      options.find((option) => option.optionId === "allow_once") ??
+      options.find((option) => option.kind === "allow_once")
+    return choice ? { outcome: "selected", optionId: choice.optionId } : { outcome: "cancelled" }
+  }
   const choice = mode === "allow" ? findAllow() : find("reject_once")
   if (!choice) return { outcome: "cancelled" }
   return { outcome: "selected", optionId: choice.optionId }

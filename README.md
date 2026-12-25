@@ -48,6 +48,9 @@ Options go under the plugin entry in `opencode.jsonc` (`{ "package": "@yggdraz/o
 | `delegateSubagents` | `boolean`                  | `true`  | Route delegation through OpenCode's native `subagent` tool, preserving real, clickable child sessions; disables Vibe's own delegation while enabled; set `false` to opt out |
 | `editPresentations` | `boolean`                    | `false` | Render completed Vibe edits with OpenCode's native diff view instead of a markdown result; marked calls never write the file a second time |
 
+`allow` never auto-approves Vibe's `allow_once_outside_workspace` option. Allowing an outside-workspace operation
+requires `permission: "ask"` and explicit approval through OpenCode; automatic modes fail closed.
+
 `vibe-acp` takes no arguments; it is started in the project directory and inherits your existing Vibe sign-in. The
 plugin never calls `authenticate`, because the CLI is already logged in.
 
@@ -60,8 +63,10 @@ URLs), which vibe-acp 3.2.2 accepts via `prompt_capabilities.embedded_context`. 
 
 Slash commands: `/vibe-logout` (ACP `logout`), `/vibe-status` (`_auth/status`), `/vibe-mode [mode]`
 (`session/set_config_option`), `/vibe-usage` (`_account/read`), `/vibe-whoami` (`_identity/read` + `_account/read`),
-`/vibe-reload` (`/reload` + catalog refresh), `/vibe-trust [trust|untrust]` (`_trust/*`), `/vibe-mcp [args]`,
-`/vibe-loops [list|create|delete|clear]` (`_loops/*`), and `/vibe-loglevel [level]` (`_logLevel/*`).
+`/vibe-reload` (`/reload` + catalog refresh), `/vibe-trust [trust|untrust]` (`_trust/*`; trust grants only the
+current working directory), `/vibe-mcp [args]`, `/vibe-loops [list|create <interval> <prompt>|delete <id>|clear]`
+(`_loops/*`; intervals use `30s`, `10m`, `2h`, or `1d` syntax), and `/vibe-loglevel [level|clear]` (`_logLevel/*`).
+Log-level changes are process-local session overrides; the command never rewrites persistent Vibe config.
 OpenCode session deletions, forks, renames, agent switches (`plan` -> `ask`), and reverts (`_rewind/to` with
 `restoreFiles: false`) are forwarded to Vibe automatically. Interactive `ask_user_question` prompts (`elicitation/create`)
 bridge to OpenCode's native `session.form`, and OpenCode compaction (`session.hook("compaction")`) runs Vibe's

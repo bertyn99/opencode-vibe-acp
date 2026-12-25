@@ -120,7 +120,8 @@ export class ProcessTracker {
         Effect.catch((error: Error) => Effect.succeed(`could not list OS processes: ${error.message}`)),
       )
       if (typeof rows === "string") return rows
-      const needle = normalize(target.command)
+      const rawNeedle = normalize(target.command)
+      const needle = normalizeCommand(target.command)
       if (needle.length < 3) return `command too short to match safely: \`${target.command}\``
 
       // Descendants of the vibe-acp child only — never the child itself, never unrelated processes.
@@ -137,7 +138,10 @@ export class ProcessTracker {
         descendants.push(row)
         queue.push(...(children.get(row.pid) ?? []))
       }
-      const matches = descendants.filter((row) => normalize(row.args).includes(needle))
+      const matches = descendants.filter((row) => {
+        const args = normalize(row.args)
+        return args.includes(needle) || args.includes(rawNeedle)
+      })
       if (matches.length === 0) {
         return `no running OS process below vibe-acp matches \`${target.command}\` — it may have exited on its own (ask Vibe: process.output)`
       }
@@ -329,6 +333,33 @@ function tryJson(text: string): unknown {
 
 function normalize(text: string): string {
   return text.replace(/\s+/g, " ").trim()
+}
+
+/** Remove shell quote delimiters without evaluating the command; `ps` shows the resulting argv. */
+function normalizeCommand(text: string): string {
+  let result = ""
+  let quote: "'" | '"' | undefined
+  let escaped = false
+  for (const char of text) {
+    if (escaped) {
+      result += char
+      escaped = false
+      continue
+    }
+    if (char === "\\" && quote !== "'") {
+      escaped = true
+      continue
+    }
+    if (quote) {
+      if (char === quote) quote = undefined
+      else result += char
+      continue
+    }
+    if (char === "'" || char === '"') quote = char
+    else result += char
+  }
+  if (escaped) result += "\\"
+  return normalize(result)
 }
 
 function shortId(id: string): string {

@@ -378,16 +378,34 @@ export interface IdentityReadResult {
 }
 
 export interface TrustStatusResult {
-  status?: string
-  cwd?: string
-  trusted?: boolean
+  trust_status?: "trusted" | "session" | "untrusted" | (string & {})
+  details?: { cwd?: string; [key: string]: unknown } | null
   [key: string]: unknown
 }
 
 export interface LogLevelResult {
-  level?: string
-  sessionOverride?: string | null
+  session?: string | null
+  env?: string | null
+  config?: string | null
+  effective?: string
   [key: string]: unknown
+}
+
+export interface VibeLoop {
+  id?: string
+  prompt?: string
+  intervalSeconds?: number | null
+  cron?: string | null
+  nextFireAt?: number
+  [key: string]: unknown
+}
+
+export interface LoopsCreateResult {
+  loop?: VibeLoop
+}
+
+export interface LoopsListResult {
+  loops?: VibeLoop[]
 }
 
 export interface RewindToResult {
@@ -400,6 +418,8 @@ export interface PermissionOption {
   name?: string
   /** `allow_once`, `allow_always`, `reject_once`. Vibe has no `reject_always`. */
   kind: "allow_once" | "allow_always" | "reject_once" | (string & {})
+  /** Vibe attaches required-permission scope details to session/permanent options. */
+  _meta?: Record<string, unknown>
 }
 
 export interface PermissionRequest {
@@ -467,4 +487,4 @@ export const MODEL_REQUIRES_UPGRADE_CODE = -31012
 export const SESSION_ENDED_CODE = -31013
 
 /** Plugin version reported to vibe-acp as `clientInfo.version`; kept in sync with package.json. */
-export const PLUGIN_VERSION = "0.2.0"
+export const PLUGIN_VERSION = "0.4.5"
