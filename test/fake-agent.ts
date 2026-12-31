@@ -699,8 +699,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (control().resumeEnded) return fail(id, -31013, "Session ended")
       // A resumed conversation keeps its history but starts from the default model and thinking level.
       const previous = disk[params.sessionId]
-      // Vibe knows only the conversations it still has on disk; anything else is `Session not found`.
-      if (!previous) return fail(id, -32602, `Session not found: ${params.sessionId}`)
+      // Vibe knows only the conversations it still has on disk; 3.2.10 uses standard ACP -32002 for this.
+      if (!previous) return fail(id, control().resumeNotFoundCode ?? -32602, `Session not found: ${params.sessionId}`)
+      const currentCwd = control().resumeCwdMismatch
+      if (typeof currentCwd === "string") {
+        return fail(id, -32602, `Session ${params.sessionId} belongs to ${currentCwd}, not ${params.cwd}`)
+      }
       const resumed = { ...FRESH(), prompts: previous.prompts }
       live.set(params.sessionId, resumed)
       mcpServers.set(params.sessionId, params.mcpServers ?? [])

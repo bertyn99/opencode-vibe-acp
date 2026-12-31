@@ -92,11 +92,16 @@ export interface SessionsOptions {
 }
 
 /**
- * The earlier Vibe conversation could not be checked (resume failed for a reason other than "not found").
+ * The earlier Vibe conversation could not be checked for a potentially transient reason.
  * Nothing was changed, so the same request can simply be sent again.
  */
 export class VibeRetryableError extends Error {
   override name = "VibeRetryableError"
+}
+
+/** The recorded Vibe conversation belongs to another workspace; retrying cannot repair the mismatch. */
+export class VibeSessionCwdError extends Error {
+  override name = "VibeSessionCwdError"
 }
 
 interface Live {
@@ -933,8 +938,9 @@ export class VibeSessions {
 
   /**
    * After a restart (or idle close) the conversation still lives on disk in Vibe; resume it.
-   * Vibe answers `-32602 Session not found` (or `-31013` Session ended since 3.2.2) for an id it no longer has,
-   * so no listing has to be searched; any other failure throws a retryable error and changes nothing.
+   * Vibe answers `-32602 Session not found` (standard ACP `-32002` since 3.2.10), or `-31013` Session ended
+   * since 3.2.2, for an id it no longer has, so no listing has to be searched. A cwd mismatch is permanent and
+   * non-retryable; any other failure throws a retryable error and changes nothing.
    * `-31011` (the conversation's lease is held by another live process — a second OpenCode instance working on
    * the same session) is reported as `"busy"`: recoverable, but only by starting a fresh conversation.
    */
@@ -950,6 +956,7 @@ export class VibeSessions {
         .pipe(
           Effect.map((setup) => ({ status: "ok" as const, setup })),
           Effect.catch((error: Error): Effect.Effect<{ status: "missing" } | { status: "busy" }, Error> => {
+            if (sessionCwdMismatch(error)) return Effect.fail(this.cwdMismatch(error))
             if (sessionNotFound(error) || sessionEnded(error)) return Effect.succeed({ status: "missing" as const })
             if (sessionOpenElsewhere(error)) return Effect.succeed({ status: "busy" as const })
             return Effect.fail(this.unverified("resume failed", error))
@@ -979,6 +986,14 @@ export class VibeSessions {
       }
       return "ok"
     })
+  }
+
+  private cwdMismatch(cause: AcpRpcError) {
+    this.options.debug?.("reattach cwd mismatch", { cause: cause.message })
+    const detail = cause.message.slice(0, 200)
+    return new VibeSessionCwdError(
+      `vibe could not resume the earlier conversation: ${detail}. Nothing was changed; retrying will not help. Return to the original workspace or start a new OpenCode session.`,
+    )
   }
 
   private unverified(what: string, cause: unknown) {
@@ -1123,10 +1138,16 @@ export function sanitizeTitle(title: string): string | undefined {
   return trimmed.slice(0, 200)
 }
 
-/** `-32602 Session not found` is Vibe's way of saying the recorded conversation is gone. */
+/** Vibe 3.2.10 rejects a resume whose requested cwd differs from the session's original workspace. */
+function sessionCwdMismatch(error: unknown): error is AcpRpcError {
+  if (!(error instanceof AcpRpcError) || error.code !== -32602) return false
+  return /^Session \S+ belongs to .+, not .+$/i.test(error.message)
+}
+
+/** `-32602` (older Vibe) or `-32002` (3.2.10) with a session-not-found message means the conversation is gone. */
 function sessionNotFound(error: unknown) {
   if (!(error instanceof AcpRpcError)) return false
-  return error.code === -32602 && /session.*not found|not found.*session/i.test(error.message)
+  return (error.code === -32602 || error.code === -32002) && /session.*not found|not found.*session/i.test(error.message)
 }
 
 /** `-31013` (vibe-acp 3.2.2): the recorded conversation has ended; recoverable exactly like "not found". */
