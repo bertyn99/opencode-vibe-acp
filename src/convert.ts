@@ -9,6 +9,8 @@ import {
   type EditPresentationRegistry,
 } from "./edit-presentation"
 import type { HostCall } from "./host-calls"
+import { rawOutputExitCode } from "./exit-code"
+import { PROVIDER_ID } from "./models"
 import { canonical } from "./sync/canonical"
 import { PLAN_CALL_PREFIX, toolInput, type ToolIdentity } from "./sync/fingerprint"
 
@@ -202,12 +204,14 @@ export class UpdateConverter {
         // result is emitted for a presented call.
         this.options.editPresentations?.resolve(known.presentation, presentationOutcome(update, status))
       } else {
+        const exitCode = rawOutputExitCode(update.rawOutput)
         parts.push({
           type: "tool-result",
           toolCallId: update.toolCallId,
           toolName: known.name,
           result: toolResult(update),
           isError: status === "failed" ? true : undefined,
+          ...(exitCode === undefined ? {} : { providerMetadata: { [PROVIDER_ID]: { exitCode } } }),
           dynamic: true,
         })
       }

@@ -1,7 +1,8 @@
 import { describe, expect, test } from "vitest"
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { PlanEntry, SessionUpdate } from "../src/acp/types"
 import { finishPart, mapUsage, normalizePath, UpdateConverter } from "../src/convert"
+import { renderHistory } from "../src/sync/render"
 
 const text = (value: string): SessionUpdate => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } })
 const thought = (value: string): SessionUpdate => ({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: value } })
@@ -58,6 +59,20 @@ describe("UpdateConverter", () => {
   test("failed tool becomes an error result", () => {
     const result = feed([tool("in_progress"), tool("failed")]).find((part) => part.type === "tool-result")
     expect(result).toMatchObject({ isError: true })
+  })
+
+  test("shell exit statuses survive as metadata without reclassifying completed calls", () => {
+    const cases = [
+      [{ exit_code: 0 }, 0],
+      [{ returncode: 7 }, 7],
+      [{ structured_content: { returncode: 1 } }, 1],
+      [{ structuredContent: { exitCode: 2 } }, 2],
+    ] as const
+    for (const [rawOutput, exitCode] of cases) {
+      const result = feed([tool("completed", { rawOutput })]).find((part) => part.type === "tool-result") as any
+      expect(result.providerMetadata).toEqual({ vibe: { exitCode } })
+      expect(result.isError).toBeUndefined()
+    }
   })
 
   test("a call first seen already completed still yields call then result", () => {
@@ -137,6 +152,24 @@ describe("UpdateConverter", () => {
       (part) => part.type === "tool-result",
     )
     expect(JSON.stringify(result).length).toBeLessThan(10_000)
+  })
+
+  test("history replay keeps the persisted shell exit status visible when output is clipped", () => {
+    const prompt: LanguageModelV3Prompt = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-exit",
+            toolName: "bash",
+            output: { type: "text", value: "x".repeat(2_000) },
+            providerOptions: { vibe: { exitCode: 1 } },
+          },
+        ],
+      },
+    ]
+    expect(renderHistory(prompt)).toContain("[truncated] [exit code 1])")
   })
 
   test("noise updates produce nothing", () => {

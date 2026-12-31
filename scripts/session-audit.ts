@@ -15,6 +15,7 @@ import { Database } from "bun:sqlite"
 import { writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { hostPartExitCode } from "../src/exit-code"
 
 // ---------------------------------------------------------------------------
 // args
@@ -55,6 +56,8 @@ const COLLISION_PAIRS: [string, string][] = [
   ["grep", "vibe_grep"],
 ]
 const NATIVE = new Set(["shell", "bash", "read", "edit", "write", "grep", "execute", "webfetch", "skill", "subagent", "question", "todowrite", "websearch"])
+/** Synthetic OpenCode todo mirrors, not model tool calls. Keep in sync with src/sync/fingerprint.ts. */
+const PLAN_CALL_PREFIX = "vibe-plan-"
 
 /** Instruction markers whose repetition inside stored system/synthetic text signals re-injection. */
 const CONTEXT_MARKERS = ["AGENTS.md", "runtime_info", "You are running", "available tools have changed"]
@@ -99,6 +102,8 @@ interface PartRow {
   data: string
 }
 
+const isSyntheticPlan = (part: PartRow) => part.call_id?.startsWith(PLAN_CALL_PREFIX) ?? false
+
 const db = new Database(DB_PATH, { readonly: true })
 
 const sessions = db
@@ -128,6 +133,7 @@ interface ToolPart {
   errText: string
   inputHash: number
   filePath: string
+  exitCode?: number
 }
 
 const hash = (s: string) => {
@@ -150,7 +156,13 @@ function parseToolPart(p: PartRow): ToolPart {
     errText,
     inputHash: hash(JSON.stringify(state.input ?? {})),
     filePath: String(state.input?.filePath ?? state.input?.path ?? ""),
+    exitCode: hostPartExitCode(d),
   }
+}
+
+interface TurnModel {
+  messageId: string
+  model: string
 }
 
 interface SessionMetrics {
@@ -158,9 +170,12 @@ interface SessionMetrics {
   slug: string
   title: string
   model: string
+  turnModels: TurnModel[]
   turns: number
   toolCalls: number
+  syntheticPlans: number
   errors: number
+  commandErrors: number
   slowCalls: number
   hungCalls: number
   swallowed: number
@@ -186,10 +201,26 @@ interface SessionMetrics {
 
 const metrics: SessionMetrics[] = []
 
+const parseJson = (data: string): any => {
+  try {
+    return JSON.parse(data)
+  } catch {
+    return {}
+  }
+}
+
+const modelLabel = (value: unknown): string => {
+  const model = (typeof value === "string" ? parseJson(value) : value) as any
+  return `${model?.id ?? "?"}@${model?.providerID ?? "?"}${model?.variant ? `/${model.variant}` : ""}`
+}
+
 for (const s of sessions) {
   const messages = messagesOf(s.id)
   const parts = partsOf(s.id)
-  const toolParts = parts.filter((p) => p.type === "tool").map(parseToolPart)
+  const toolRows = parts.filter((p) => p.type === "tool")
+  const realToolRows = toolRows.filter((p) => !isSyntheticPlan(p))
+  const toolParts = realToolRows.map(parseToolPart)
+  const syntheticPlans = toolRows.length - realToolRows.length
 
   // F1: the same capability called under both its native and its vibe_ name
   const nameCounts: Record<string, number> = {}
@@ -202,7 +233,7 @@ for (const s of sessions) {
   const slowCalls = toolParts.filter((t) => t.latencyMs >= SLOW_CALL_MS).length
   const hungCalls = toolParts.filter((t) => t.latencyMs >= HUNG_CALL_MS).length
   const toolPartsByMsg = new Map<string, number>()
-  for (const p of parts) if (p.type === "tool") toolPartsByMsg.set(p.message_id, (toolPartsByMsg.get(p.message_id) ?? 0) + 1)
+  for (const p of toolRows) toolPartsByMsg.set(p.message_id, (toolPartsByMsg.get(p.message_id) ?? 0) + 1)
   let swallowed = 0
   for (const m of messages) {
     if (m.type !== "assistant") continue
@@ -236,8 +267,7 @@ for (const s of sessions) {
 
   // F4: unbatched loops — runs of consecutive assistant turns with exactly one tool call
   const partsByMsg = new Map<string, PartRow[]>()
-  for (const p of parts) {
-    if (p.type !== "tool") continue
+  for (const p of realToolRows) {
     const a = partsByMsg.get(p.message_id) ?? []
     a.push(p)
     partsByMsg.set(p.message_id, a)
@@ -286,20 +316,21 @@ for (const s of sessions) {
   // F7: session title is a raw error string (title generation burned on an MCP error)
   const titleError = /failed|error|mcp_transport/i.test(s.title ?? "")
 
-  let model: any = {}
-  try {
-    model = JSON.parse(s.model || "{}")
-  } catch {}
+  const turnModels = assistantSeq.map((message) => ({ messageId: message.id, model: modelLabel(parseJson(message.data).model) }))
+  const usedModels = [...new Set(turnModels.map((turn) => turn.model))]
   const input = s.tokens_input ?? 0
   const cacheRead = s.tokens_cache_read ?? 0
   metrics.push({
     id: s.id,
     slug: s.slug ?? s.id.slice(0, 12),
     title: (s.title ?? "").slice(0, 80),
-    model: `${model.id ?? "?"}@${model.providerID ?? "?"}${model.variant ? "/" + model.variant : ""}`,
+    model: usedModels.length > 0 ? usedModels.join(" -> ") : modelLabel(s.model),
+    turnModels,
     turns: assistantSeq.length,
     toolCalls: toolParts.length,
+    syntheticPlans,
     errors: toolParts.filter((t) => t.isError).length,
+    commandErrors: toolParts.filter((t) => t.exitCode !== undefined && t.exitCode !== 0).length,
     slowCalls,
     hungCalls,
     swallowed,
@@ -407,10 +438,11 @@ const checks: Check[] = [
 
 if (!QUIET) {
   console.log(`session-audit eval: ${metrics.length} "${PROVIDER}" sessions from ${DB_PATH}\n`)
-  console.log("slug | model | turns | tools | err | slow | hung | swall | maxRun | cache% | rsn/out | titleErr")
+  console.log("tools excludes synthetic plan mirrors; err = bridge/tool errors; nonzero = preserved command exit codes != 0")
+  console.log("slug | model | turns | tools | plans | err | nonzero | slow | hung | swall | maxRun | cache% | rsn/out | titleErr")
   for (const m of metrics) {
     console.log(
-      [m.slug, m.model, m.turns, m.toolCalls, m.errors, m.slowCalls, m.hungCalls, m.swallowed, m.maxSingleRun, `${(m.cacheHit * 100).toFixed(0)}%`, m.reasoningRatio.toFixed(2), m.titleError ? "Y" : ""].join(" | "),
+      [m.slug, m.model, m.turns, m.toolCalls, m.syntheticPlans, m.errors, m.commandErrors, m.slowCalls, m.hungCalls, m.swallowed, m.maxSingleRun, `${(m.cacheHit * 100).toFixed(0)}%`, m.reasoningRatio.toFixed(2), m.titleError ? "Y" : ""].join(" | "),
     )
   }
   console.log("")

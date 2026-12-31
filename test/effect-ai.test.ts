@@ -102,4 +102,61 @@ describe("Effect AI ACP transport", () => {
     expect(hostCall?.providerExecuted).toBeUndefined()
     expect(parts.at(-1)?.type).toBe("finish")
   })
+
+  test("preserves a completed shell call's exit code through both stream adapters", async () => {
+    const dependencies: TransportDependencies = {
+      run: (request) =>
+        Effect.sync(() => {
+          request.onUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId: "call-exit",
+            title: "false",
+            kind: "execute",
+            status: "in_progress",
+            rawInput: { command: "false" },
+            _meta: { tool_name: "bash", effect_kind: "shell" },
+          })
+          request.onUpdate({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call-exit",
+            title: "false",
+            kind: "execute",
+            status: "completed",
+            rawOutput: { structured_content: { returncode: 1, stdout: "", stderr: "boom" } },
+            content: [{ type: "content", content: { type: "text", text: "boom" } }],
+            _meta: { tool_name: "bash", effect_kind: "shell" },
+          })
+          return outcome()
+        }),
+    }
+    const input = prompt()
+    const events = await collect(
+      {
+        dependencies,
+        modelId: "model_1",
+        sessionID: "ses_1",
+        primary: true,
+        signal: new AbortController().signal,
+        prompt: input,
+        tools: [],
+      },
+      options(input),
+    )
+
+    expect(events.find((event) => event.type === "tool-result")).toMatchObject({
+      type: "tool-result",
+      id: "call-exit",
+      result: { type: "text", value: "boom" },
+      native: { vibe: { exitCode: 1 } },
+    })
+    const adapter = new HostStreamAdapter()
+    const parts = events.flatMap((event) => adapter.push(event))
+    expect(parts.find((part) => part.type === "tool-result")).toMatchObject({
+      type: "tool-result",
+      toolCallId: "call-exit",
+      result: { type: "text", value: "boom" },
+      isError: undefined,
+      providerMetadata: { vibe: { exitCode: 1 } },
+    })
+  })
 })

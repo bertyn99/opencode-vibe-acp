@@ -2,6 +2,7 @@
 // Only fields this plugin reads are typed; everything else stays `unknown` and is ignored.
 
 import { Schema } from "effect"
+import type { ExitCodeFields } from "../exit-code"
 
 export type JsonObject = Record<string, unknown>
 
@@ -91,11 +92,14 @@ export interface ToolMeta {
 }
 
 /** `rawOutput` of an `execute` tool call. `output` is the untruncated form Vibe keeps alongside the clamped streams. */
-export interface ToolRawOutput {
+export interface ToolRawOutput extends ExitCodeFields {
   stdout?: string
   stderr?: string
   output?: string
   truncated?: boolean
+  /** Current vibe-acp nests the captured shell result here; older transports put these fields at the top level. */
+  structured_content?: ExitCodeFields
+  structuredContent?: ExitCodeFields
 }
 
 /**

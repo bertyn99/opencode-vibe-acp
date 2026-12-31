@@ -1,6 +1,7 @@
-import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider"
+import type { LanguageModelV3Message, LanguageModelV3Prompt, SharedV3ProviderOptions } from "@ai-sdk/provider"
 import type { ContentBlock } from "../acp/types"
 import { isEditPresentationId } from "../edit-presentation"
+import { providerOptionsExitCode } from "../exit-code"
 import { isHostCallId } from "../host-calls"
 import { PLAN_CALL_PREFIX } from "./fingerprint"
 
@@ -137,7 +138,7 @@ export function renderHistory(messages: readonly LanguageModelV3Message[]) {
         }
         if (part.type === "tool-result") {
           if (part.toolCallId.startsWith(PLAN_CALL_PREFIX) || isHostCallId(part.toolCallId)) return []
-          return [`(tool ${part.toolName} returned ${clip(outputText(part.output))})`]
+          return [`(tool ${part.toolName} returned ${toolOutputText(part)})`]
         }
         if (part.type === "file") return [`[file: ${part.mediaType}]`]
         return []
@@ -153,7 +154,7 @@ export function renderHistory(messages: readonly LanguageModelV3Message[]) {
     const parts = message.content.filter((part) => part.type !== "tool-result" || !isHostCallId(part.toolCallId))
     if (parts.length > 0) {
       lines.push(
-        `[tool results]\n${parts.map((part) => (part.type === "tool-result" ? `${part.toolName}: ${clip(outputText(part.output))}` : "(approval response)")).join("\n")}`,
+        `[tool results]\n${parts.map((part) => (part.type === "tool-result" ? `${part.toolName}: ${toolOutputText(part)}` : "(approval response)")).join("\n")}`,
       )
     }
   }
@@ -210,6 +211,12 @@ function outputText(output: { type: string; value?: unknown; reason?: string }):
   if (output.type === "content" && Array.isArray(output.value))
     return output.value.map((item: { type: string; text?: string }) => (item.type === "text" ? item.text : `[${item.type}]`)).join("\n")
   return JSON.stringify(output.value)
+}
+
+function toolOutputText(part: { output: Parameters<typeof outputText>[0]; providerOptions?: SharedV3ProviderOptions }): string {
+  const text = clip(outputText(part.output))
+  const exitCode = providerOptionsExitCode(part.providerOptions)
+  return exitCode === undefined ? text : `${text} [exit code ${exitCode}]`
 }
 
 const clip = (text: string) => (text.length > MAX_TOOL_CHARS ? `${text.slice(0, MAX_TOOL_CHARS)}… [truncated]` : text)
