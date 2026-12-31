@@ -8,6 +8,8 @@ export interface TrackedProcess {
   processId: string
   command: string
   cwd?: string
+  /** Optional presentation label supplied by Vibe; never used for process matching or signalling. */
+  description?: string
   status: "running" | "stopped" | "exited" | "unknown"
   exitCode?: number
   startedAt: number
@@ -38,6 +40,7 @@ export interface ProcessTrackerOptions {
 interface PendingStart {
   command: string
   cwd?: string
+  description?: string
 }
 
 const PROCESS_TOOLS = new Set(["process.start", "process.stop", "process.output", "process.list"])
@@ -76,7 +79,14 @@ export class ProcessTracker {
       if (base === "process.start") {
         const input = parseInput(update.rawInput)
         const command = typeof input?.command === "string" ? input.command : undefined
-        if (command) this.pending.set(update.toolCallId, { command, cwd: typeof input?.cwd === "string" ? input.cwd : undefined })
+        if (command) {
+          const description = typeof input?.description === "string" ? normalize(input.description) : ""
+          this.pending.set(update.toolCallId, {
+            command,
+            cwd: typeof input?.cwd === "string" ? input.cwd : undefined,
+            ...(description ? { description } : {}),
+          })
+        }
       }
       return
     }
@@ -208,17 +218,19 @@ export class ProcessTracker {
       processId,
       command: pending.command,
       cwd: pending.cwd,
+      ...(pending.description ? { description: pending.description } : {}),
       status,
       exitCode: result?.exitCode ?? undefined,
       startedAt: this.now(),
     }
     this.track(sessionID, tracked)
+    const label = pending.description ?? pending.command
     if (status === "running") {
-      this.options.notify(sessionID, `[vibe process] started: \`${pending.command}\` (id: ${shortId(processId)})`)
+      this.options.notify(sessionID, `[vibe process] started: \`${label}\` (id: ${shortId(processId)})`)
     } else if (status === "exited") {
       this.options.notify(
         sessionID,
-        `[vibe process] exited immediately (code ${tracked.exitCode ?? "?"}): \`${pending.command}\``,
+        `[vibe process] exited immediately (code ${tracked.exitCode ?? "?"}): \`${label}\``,
       )
     }
   }
@@ -229,7 +241,7 @@ export class ProcessTracker {
     const tracked = processId ? this.find(sessionID, processId) : undefined
     if (!tracked || tracked.status !== "running") return
     tracked.status = "stopped"
-    this.options.notify(sessionID, `[vibe process] stopped: \`${tracked.command}\``)
+    this.options.notify(sessionID, `[vibe process] stopped: \`${tracked.description ?? tracked.command}\``)
   }
 
   private finishOutput(sessionID: string, update: ToolCallUpdate) {
@@ -244,7 +256,7 @@ export class ProcessTracker {
     tracked.exitCode = result?.exitCode ?? undefined
     this.options.notify(
       sessionID,
-      `[vibe process] exited (code ${tracked.exitCode ?? "?"}): \`${tracked.command}\``,
+      `[vibe process] exited (code ${tracked.exitCode ?? "?"}): \`${tracked.description ?? tracked.command}\``,
     )
   }
 

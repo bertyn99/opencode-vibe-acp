@@ -326,11 +326,12 @@ export function registerVibeCommands(editor: CommandEditorLike, deps: CommandBri
   })
 }
 
-/** One line of `/vibe-processes` output: `  1. running  \`nuxt dev\` (id: process-abc…)`. */
+/** One line of `/vibe-processes` output, using Vibe's optional description in place of the command. */
 function formatProcessRow(p: TrackedProcess, index: number): string {
   const id = p.processId.length > 24 ? `${p.processId.slice(0, 24)}…` : p.processId
   const status = p.status === "exited" && p.exitCode !== undefined ? `exited(${p.exitCode})` : p.status
-  return `  ${index}. ${status.padEnd(12)} \`${p.command}\` (id: ${id})`
+  const label = p.description ?? p.command
+  return `  ${index}. ${status.padEnd(12)} \`${label}\` (id: ${id})`
 }
 
 function promptText(prompt: string | { text: string } | undefined): string {

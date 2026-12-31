@@ -18,12 +18,12 @@ function update(overrides: Partial<ToolCallUpdate> & { toolCallId: string }): To
 }
 
 /** `tool_call` (pending/in_progress) for `process.start` with the given command. */
-function startPending(callId: string, command: string, cwd?: string): ToolCallUpdate {
+function startPending(callId: string, command: string, cwd?: string, description?: string): ToolCallUpdate {
   return update({
     toolCallId: callId,
     sessionUpdate: "tool_call",
     status: "in_progress",
-    rawInput: { command, ...(cwd ? { cwd } : {}) },
+    rawInput: { command, ...(cwd ? { cwd } : {}), ...(description !== undefined ? { description } : {}) },
     _meta: { tool_name: "process.start" },
   })
 }
@@ -124,6 +124,27 @@ describe("ProcessTracker.observe", () => {
     expect(list[0]!.status).toBe("running")
     expect(notifications).toHaveLength(1)
     expect(notifications[0]!.text).toContain("started")
+    expect(notifications[0]!.text).toContain("nuxt dev")
+  })
+
+  it("normalizes an optional description for display and keeps the raw command", () => {
+    const { tracker, notifications } = makeTracker()
+    tracker.observe("ses_1", startPending("call_1", "nuxt dev", undefined, "  Run   dev server\n"))
+    tracker.observe("ses_1", startCompleted("call_1", { processId: "process-abc", status: "running" }))
+
+    const tracked = tracker.list("ses_1")[0]!
+    expect(tracked.command).toBe("nuxt dev")
+    expect(tracked.description).toBe("Run dev server")
+    expect(notifications[0]!.text).toContain("Run dev server")
+    expect(notifications[0]!.text).not.toContain("nuxt dev")
+  })
+
+  it("treats a blank description as absent", () => {
+    const { tracker, notifications } = makeTracker()
+    tracker.observe("ses_1", startPending("call_1", "nuxt dev", undefined, "  \n "))
+    tracker.observe("ses_1", startCompleted("call_1", { processId: "process-abc", status: "running" }))
+
+    expect(tracker.list("ses_1")[0]!.description).toBeUndefined()
     expect(notifications[0]!.text).toContain("nuxt dev")
   })
 
@@ -452,6 +473,19 @@ describe("ProcessTracker.kill", () => {
     expect(report).toContain("pids 1006")
   })
 
+  it("uses the raw command for selection and OS matching when a description is present", async () => {
+    const signalLog: { pid: number; sig: string }[] = []
+    const { tracker } = killTracker(signalLog)
+    tracker.observe("ses_1", startPending("call_1", "nuxt dev", undefined, "Run dev server"))
+    tracker.observe("ses_1", startCompleted("call_1", { processId: "process-a", status: "running" }))
+
+    const report = await runEffect(tracker.kill("ses_1", "nuxt"))
+
+    const termed = signalLog.filter((s) => s.sig === "SIGTERM").map((s) => s.pid)
+    expect(termed.sort()).toEqual([1001, 1002, 1003])
+    expect(report).toContain("nuxt dev")
+  })
+
   it("kills by command substring", async () => {
     const signalLog: { pid: number; sig: string }[] = []
     const { tracker } = killTracker(signalLog)
@@ -647,6 +681,17 @@ describe("vibe-processes / vibe-process-kill commands", () => {
     expect(synthetics[0]!.text).toContain("bun test")
     expect(synthetics[0]!.text).toContain("1.")
     expect(synthetics[0]!.text).toContain("2.")
+  })
+
+  it("/vibe-processes shows a description instead of the command when provided", async () => {
+    const { tracker, commands, synthetics } = setup()
+    tracker.observe("ses_1", startPending("call_1", "nuxt dev", undefined, "Run dev server"))
+    tracker.observe("ses_1", startCompleted("call_1", { processId: "process-abc", status: "running" }))
+
+    await runEffect(commands.get("vibe-processes")!.execute({ sessionID: "ses_1" }))
+
+    expect(synthetics[0]!.text).toContain("Run dev server")
+    expect(synthetics[0]!.text).not.toContain("nuxt dev")
   })
 
   it("/vibe-processes reports when nothing is tracked", async () => {
