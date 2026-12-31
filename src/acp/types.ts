@@ -491,4 +491,4 @@ export const MODEL_REQUIRES_UPGRADE_CODE = -31012
 export const SESSION_ENDED_CODE = -31013
 
 /** Plugin version reported to vibe-acp as `clientInfo.version`; kept in sync with package.json. */
-export const PLUGIN_VERSION = "0.4.5"
+export const PLUGIN_VERSION = "0.4.6"
